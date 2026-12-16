@@ -169,6 +169,17 @@ class UsageWindowAggregatorTest {
     }
 
     @Test
+    fun totalBytesSaturatesInsteadOfOverflowing() {
+        val rows = listOf(
+            row("huge", bucketStart = bucket, rx = Long.MAX_VALUE, tx = Long.MAX_VALUE),
+        )
+        val result = UsageWindowAggregator.aggregate(rows, bucket, 2 * bucket, bucket).single()
+        assertEquals(Long.MAX_VALUE, result.rxBytes)
+        assertEquals(Long.MAX_VALUE, result.txBytes)
+        assertEquals(Long.MAX_VALUE, result.totalBytes)
+    }
+
+    @Test
     fun negativeComponentsAreClampedAndTotalsStayConsistent() {
         val rows = listOf(
             row("app", bucketStart = bucket, rx = 1000, tx = -500, rxBg = -200, txBg = 300),

@@ -63,6 +63,7 @@ data class DashboardUiState(
     val liveRxBytesPerSec: Long = 0L,
     val liveTxBytesPerSec: Long = 0L,
     val todayTotalBytes: Long = 0L,
+    val cycleTotalBytes: Long = 0L,
     val speed: DashboardSpeedSummary = DashboardSpeedSummary(false, 0, 0),
     val displayUnit: DisplayUnit = DisplayUnit.AUTO,
     val packages: List<DashboardPackageCard> = emptyList(),
@@ -87,6 +88,7 @@ class DashboardViewModel(private val container: AppContainer) : ViewModel() {
         DashboardUiState(
             hasUsageAccess = PermissionHelper.hasUsageAccess(context),
             setupPermission = readSetupPermissions(),
+            availableUpdate = container.updateStateHolder.availableUpdate.value,
         ),
     )
     val uiState: StateFlow<DashboardUiState> = _uiState.asStateFlow()
@@ -136,8 +138,16 @@ class DashboardViewModel(private val container: AppContainer) : ViewModel() {
                 timeTick,
             ) { packages, now -> DashboardSummaryBuilder.activePackageCards(packages, now) }
                 .collect { cards ->
-                    _uiState.update { it.copy(packages = cards) }
+                    _uiState.update {
+                        it.copy(
+                            packages = cards,
+                            cycleTotalBytes = DashboardSummaryBuilder.cycleUsageTotal(cards),
+                        )
+                    }
                 }
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            container.updateStateHolder.checkSilentlyIfNeeded(BuildConfig.VERSION_CODE)
         }
         viewModelScope.launch {
             container.updateStateHolder.availableUpdate.collect { info ->

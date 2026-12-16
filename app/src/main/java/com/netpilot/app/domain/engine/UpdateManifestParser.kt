@@ -33,7 +33,7 @@ object UpdateManifestParser {
         }
 
         val sha256 = when (val value = obj["sha256"]) {
-            null -> null
+            null -> throw IllegalArgumentException("Missing sha256")
             is String -> {
                 if (!AppVersionPolicy.isValidSha256(value)) {
                     throw IllegalArgumentException("sha256 must be 64 hex characters")

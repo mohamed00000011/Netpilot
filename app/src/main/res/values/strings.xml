@@ -19,6 +19,7 @@
     <string name="dashboard_download">تحميل</string>
     <string name="dashboard_upload">رفع</string>
     <string name="dashboard_today_usage">استهلاك اليوم</string>
+    <string name="dashboard_cycle_usage">استهلاك الدورة</string>
     <string name="dashboard_speed_limit_title">تحديد السرعة</string>
     <string name="dashboard_speed_limit_on">مفعّل</string>
     <string name="dashboard_speed_limit_off">متوقف</string>

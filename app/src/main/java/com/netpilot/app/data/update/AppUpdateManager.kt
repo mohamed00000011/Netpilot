@@ -41,7 +41,7 @@ sealed class UpdateDownloadResult {
     data class Failed(val reason: UpdateDownloadFailure) : UpdateDownloadResult()
 }
 
-enum class UpdateDownloadFailure { NETWORK, INVALID_URL, CHECKSUM_MISMATCH, IO }
+enum class UpdateDownloadFailure { NETWORK, INVALID_URL, CHECKSUM_MISMATCH, MISSING_CHECKSUM, IO }
 
 enum class InstallOutcome { INSTALLER_OPENED, PERMISSION_SETTINGS_OPENED, FAILED }
 
@@ -119,6 +119,10 @@ class AppUpdateManager(
         if (!AppVersionPolicy.isTrustedApkUrl(info.apkUrl)) {
             return@withContext UpdateDownloadResult.Failed(UpdateDownloadFailure.INVALID_URL)
         }
+        val expectedSha = info.sha256
+        if (expectedSha.isNullOrBlank()) {
+            return@withContext UpdateDownloadResult.Failed(UpdateDownloadFailure.MISSING_CHECKSUM)
+        }
         val dir = updateDirectory()
         if (dir.exists()) {
             dir.listFiles()?.forEach { it.deleteRecursively() }
@@ -157,12 +161,9 @@ class AppUpdateManager(
                     output.flush()
                 }
             }
-            val expectedSha = info.sha256
-            if (!expectedSha.isNullOrBlank()) {
-                val actualSha = Sha256.sha256Hex(partFile, SHA256_BUFFER_SIZE)
-                if (!actualSha.equals(expectedSha, ignoreCase = true)) {
-                    return@withContext UpdateDownloadResult.Failed(UpdateDownloadFailure.CHECKSUM_MISMATCH)
-                }
+            val actualSha = Sha256.sha256Hex(partFile, SHA256_BUFFER_SIZE)
+            if (!actualSha.equals(expectedSha, ignoreCase = true)) {
+                return@withContext UpdateDownloadResult.Failed(UpdateDownloadFailure.CHECKSUM_MISMATCH)
             }
             if (targetFile.exists()) targetFile.delete()
             if (!partFile.renameTo(targetFile)) {
@@ -207,16 +208,15 @@ class AppUpdateManager(
     fun installDownloadedUpdate(expectedSha256: String? = null): InstallOutcome {
         val file = updateApkFile()
         if (!file.isFile || file.length() <= 0L) return InstallOutcome.FAILED
-        if (!expectedSha256.isNullOrBlank()) {
-            val actualSha = try {
-                Sha256.sha256Hex(file, SHA256_BUFFER_SIZE)
-            } catch (_: IOException) {
-                ""
-            }
-            if (!actualSha.equals(expectedSha256, ignoreCase = true)) {
-                file.delete()
-                return InstallOutcome.FAILED
-            }
+        if (expectedSha256.isNullOrBlank()) return InstallOutcome.FAILED
+        val actualSha = try {
+            Sha256.sha256Hex(file, SHA256_BUFFER_SIZE)
+        } catch (_: IOException) {
+            ""
+        }
+        if (!actualSha.equals(expectedSha256, ignoreCase = true)) {
+            file.delete()
+            return InstallOutcome.FAILED
         }
         if (!canRequestPackageInstalls()) {
             return if (openInstallPermissionSettings()) {

@@ -149,7 +149,9 @@ class SystemUsageCollector(
                     detailsUids = detailsUids,
                     samples = samples,
                 )
-                if (!summaryOk && detailsUids.isEmpty()) {
+                if (!summaryOk) {
+                    // Keep the cursor on this window so a later sync can recover any
+                    // summary-only UIDs (for example hotspot -5) without losing bytes.
                     failedNetworks += type
                 }
             }
@@ -245,7 +247,11 @@ class SystemUsageCollector(
         val missingUids = missing.mapTo(HashSet()) { it.uid }
         for (slice in slices) {
             val sliceSummary = readSummary(statsManager, legacyType, subscriberId, slice.startMs, slice.endMs)
-                ?: continue
+            if (sliceSummary == null) {
+                // Do not silently skip a slice and let the cursor move past its missing
+                // summary-only bytes; retry the whole window on the next sync instead.
+                return false
+            }
             for (entry in UsageSampleReconciler.aggregateByUid(sliceSummary)) {
                 if (entry.uid !in missingUids) continue
                 samples += sample(

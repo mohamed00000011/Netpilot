@@ -34,7 +34,7 @@ object UsageWindowAggregator {
         val backgroundBytes: Long,
     ) {
         val totalBytes: Long
-            get() = rxBytes + txBytes
+            get() = if (rxBytes > Long.MAX_VALUE - txBytes) Long.MAX_VALUE else rxBytes + txBytes
     }
 
     private class Accumulator(var uid: Int) {

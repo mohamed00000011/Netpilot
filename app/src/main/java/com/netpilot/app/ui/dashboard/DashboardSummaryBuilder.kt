@@ -108,4 +108,14 @@ object DashboardSummaryBuilder {
         downloadKbps = downloadKbps.coerceAtLeast(0),
         uploadKbps = uploadKbps.coerceAtLeast(0),
     )
+
+    /** Total current-cycle usage for all active package cards (0 when none). */
+    fun cycleUsageTotal(cards: List<DashboardPackageCard>): Long {
+        var total = 0L
+        for (card in cards) {
+            val used = card.usedBytes.coerceAtLeast(0L)
+            total = if (total > Long.MAX_VALUE - used) Long.MAX_VALUE else total + used
+        }
+        return total
+    }
 }

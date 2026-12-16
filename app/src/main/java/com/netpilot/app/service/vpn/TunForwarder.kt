@@ -1027,9 +1027,10 @@ class TunForwarder(
 
     private fun flushUdpUpload(session: UdpSession, nowMs: Long) {
         val flowKey = session.flowKey.keyString()
+        val exempt = isSpeedShapingExempt(session.uid)
         while (session.pendingUpload.isNotEmpty()) {
             val payload = session.pendingUpload.first()
-            if (!isSpeedShapingExempt(session.uid) && !trafficShaper.consumeUpload(flowKey, payload.size)) break
+            if (!exempt && !trafficShaper.consumeUpload(flowKey, payload.size)) break
             val written = try {
                 session.channel.write(ByteBuffer.wrap(payload))
             } catch (_: IOException) {
@@ -1038,10 +1039,10 @@ class TunForwarder(
                 return
             }
             if (written <= 0) {
-                if (written == 0) trafficShaper.refundUpload(payload.size)
+                if (written == 0 && !exempt) trafficShaper.refundUpload(payload.size)
                 break
             }
-            if (written < payload.size) {
+            if (written < payload.size && !exempt) {
                 trafficShaper.refundUpload(payload.size - written)
             }
             EngineTrafficCounters.addUpload(written)
@@ -1304,7 +1305,11 @@ class TunForwarder(
     }
 
     private fun advertisedWindowField(session: TcpSession, unscaled: Boolean = false): Int {
-        val maxWindow = trafficShaper.advertisedReceiveWindowBytes(RECEIVE_WINDOW_BYTES)
+        val maxWindow = if (isSpeedShapingExempt(session.uid)) {
+            RECEIVE_WINDOW_BYTES
+        } else {
+            trafficShaper.advertisedReceiveWindowBytes(RECEIVE_WINDOW_BYTES)
+        }
         val available = (maxWindow - session.uploadQueue.size).coerceAtLeast(0)
         return TcpFlowPolicy.advertisedWindowField(
             availableBytes = available,

@@ -22,7 +22,7 @@ data class MonitorEntryInput(
     val category: AppCategory = AppCategory.OTHER,
 ) {
     val totalBytes: Long
-        get() = rxBytes + txBytes
+        get() = if (rxBytes > Long.MAX_VALUE - txBytes) Long.MAX_VALUE else rxBytes + txBytes
 }
 
 data class MonitorListItem(
@@ -53,10 +53,10 @@ object MonitorListBuilder {
                     label = existing.label.ifBlank { input.label },
                     isSystemApp = existing.isSystemApp || input.isSystemApp,
                     isDeleted = existing.isDeleted || input.isDeleted,
-                    rxBytes = existing.rxBytes + input.rxBytes,
-                    txBytes = existing.txBytes + input.txBytes,
-                    foregroundBytes = existing.foregroundBytes + input.foregroundBytes,
-                    backgroundBytes = existing.backgroundBytes + input.backgroundBytes,
+                    rxBytes = safeAdd(existing.rxBytes, input.rxBytes),
+                    txBytes = safeAdd(existing.txBytes, input.txBytes),
+                    foregroundBytes = safeAdd(existing.foregroundBytes, input.foregroundBytes),
+                    backgroundBytes = safeAdd(existing.backgroundBytes, input.backgroundBytes),
                     lastConnectedAt = maxOfNullable(existing.lastConnectedAt, input.lastConnectedAt),
                     hasAnomaly = existing.hasAnomaly || input.hasAnomaly,
                     isCloned = existing.isCloned || input.isCloned,
@@ -64,8 +64,8 @@ object MonitorListBuilder {
             }
         }
         val visibleInputs = merged.values.toList()
-        val totalRx = visibleInputs.sumOf { it.rxBytes }
-        val totalTx = visibleInputs.sumOf { it.txBytes }
+        val totalRx = visibleInputs.fold(0L) { acc, input -> safeAdd(acc, input.rxBytes) }
+        val totalTx = visibleInputs.fold(0L) { acc, input -> safeAdd(acc, input.txBytes) }
         val needle = query.trim()
         val filtered = if (needle.isEmpty()) {
             visibleInputs
@@ -85,7 +85,7 @@ object MonitorListBuilder {
             items = items,
             totalRxBytes = totalRx,
             totalTxBytes = totalTx,
-            totalBytes = totalRx + totalTx,
+            totalBytes = safeAdd(totalRx, totalTx),
         )
     }
 
@@ -94,4 +94,7 @@ object MonitorListBuilder {
         b == null -> a
         else -> maxOf(a, b)
     }
+
+    private fun safeAdd(a: Long, b: Long): Long =
+        if (a > Long.MAX_VALUE - b) Long.MAX_VALUE else a + b
 }

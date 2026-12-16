@@ -176,7 +176,9 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
                         updateState = UpdateUiState.Error(
                             messageRes = when (result.reason) {
                                 UpdateDownloadFailure.NETWORK -> R.string.settings_update_error_network
-                                UpdateDownloadFailure.CHECKSUM_MISMATCH -> R.string.settings_update_error_checksum
+                                UpdateDownloadFailure.CHECKSUM_MISMATCH,
+                                UpdateDownloadFailure.MISSING_CHECKSUM,
+                                -> R.string.settings_update_error_checksum
                                 UpdateDownloadFailure.INVALID_URL,
                                 UpdateDownloadFailure.IO,
                                 -> R.string.settings_update_error_download

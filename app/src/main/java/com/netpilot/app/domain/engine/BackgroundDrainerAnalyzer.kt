@@ -16,7 +16,7 @@ data class BackgroundDrainerInput(
     val backgroundBytes: Long,
 ) {
     val totalBytes: Long
-        get() = rxBytes + txBytes
+        get() = if (rxBytes > Long.MAX_VALUE - txBytes) Long.MAX_VALUE else rxBytes + txBytes
 }
 
 data class BackgroundDrainerItem(

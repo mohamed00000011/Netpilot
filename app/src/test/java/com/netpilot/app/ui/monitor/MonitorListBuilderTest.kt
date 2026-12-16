@@ -136,6 +136,25 @@ class MonitorListBuilderTest {
     }
 
     @Test
+    fun hugeUsageTotalsAndMergesSaturateInsteadOfOverflowing() {
+        val result = MonitorListBuilder.build(
+            listOf(
+                entry("com.app", "App", rx = Long.MAX_VALUE, tx = 0),
+                entry("com.app", "App", rx = 100, tx = Long.MAX_VALUE),
+                entry("other", "Other", rx = 0, tx = 1),
+            ),
+            query = "",
+        )
+        val merged = result.items.first { it.input.key == "com.app" }.input
+        assertEquals(Long.MAX_VALUE, merged.rxBytes)
+        assertEquals(Long.MAX_VALUE, merged.txBytes)
+        assertEquals(Long.MAX_VALUE, merged.totalBytes)
+        assertEquals(Long.MAX_VALUE, result.totalRxBytes)
+        assertEquals(Long.MAX_VALUE, result.totalTxBytes)
+        assertEquals(Long.MAX_VALUE, result.totalBytes)
+    }
+
+    @Test
     fun excludesUidAllAggregateRow() {
         val result = MonitorListBuilder.build(
             listOf(

@@ -117,6 +117,22 @@ class BackgroundDrainerAnalyzerTest {
     }
 
     @Test
+    fun inputTotalBytesSaturatesInsteadOfOverflowing() {
+        val input = BackgroundDrainerInput(
+            packageName = "com.huge.app",
+            uid = 10999,
+            label = "Huge",
+            isSystemApp = false,
+            isDeleted = false,
+            rxBytes = Long.MAX_VALUE,
+            txBytes = Long.MAX_VALUE,
+            foregroundBytes = 0L,
+            backgroundBytes = 0L,
+        )
+        assertEquals(Long.MAX_VALUE, input.totalBytes)
+    }
+
+    @Test
     fun selfPackageAndDeletedAppsAreNotBlockableAndNegativeMinIsClamped() {
         val inputs = listOf(
             BackgroundDrainerInput(

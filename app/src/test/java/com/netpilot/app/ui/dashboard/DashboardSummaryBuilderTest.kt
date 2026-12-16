@@ -106,6 +106,38 @@ class DashboardSummaryBuilderTest {
     }
 
     @Test
+    fun cycleUsageTotalSumsActiveCardsWithOverflowProtection() {
+        val zone = ZoneId.of("UTC")
+        val now = LocalDate.of(2026, 12, 16).atStartOfDay(zone).toInstant().toEpochMilli()
+        val pkg = DataPackage(
+            id = 1L,
+            name = "أ",
+            networkType = NetworkType.WIFI,
+            limitBytes = 1000L,
+            cycleStartDay = 1,
+            trackedDeltaBytes = 300L,
+            isActive = true,
+            createdAt = now - 86_400_000L,
+        )
+        val cards = DashboardSummaryBuilder.activePackageCards(
+            listOf(pkg, pkg.copy(id = 2L, trackedDeltaBytes = 450L)),
+            now,
+            zone,
+        )
+        assertEquals(750L, DashboardSummaryBuilder.cycleUsageTotal(cards))
+        assertEquals(0L, DashboardSummaryBuilder.cycleUsageTotal(emptyList()))
+        assertEquals(
+            Long.MAX_VALUE,
+            DashboardSummaryBuilder.cycleUsageTotal(
+                listOf(
+                    DashboardPackageCard(1L, "a", Long.MAX_VALUE - 1L, 10L, 0L, 0f, null, false),
+                    DashboardPackageCard(2L, "b", 5L, 10L, 0L, 0f, null, false),
+                ),
+            ),
+        )
+    }
+
+    @Test
     fun speedSummaryClampsNegativeValuesAndReportsLimit() {
         val summary = DashboardSummaryBuilder.speedSummary(true, 1000, -5)
         assertTrue(summary.enabled)
