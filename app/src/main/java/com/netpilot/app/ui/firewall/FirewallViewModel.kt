@@ -6,17 +6,24 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.netpilot.app.AppContainer
 import com.netpilot.app.data.system.PermissionHelper
+import com.netpilot.app.domain.engine.FirewallCategoryBulkPolicy
+import com.netpilot.app.domain.model.AppCategory
 import com.netpilot.app.domain.model.FirewallAppEntry
 import com.netpilot.app.domain.model.FirewallMode
 import com.netpilot.app.domain.model.FirewallRule
 import com.netpilot.app.service.vpn.VpnStopReason
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
 
 enum class FirewallFilter {
     ALL,
@@ -36,6 +43,7 @@ data class FirewallAppRowUi(
 
 data class FirewallUiState(
     val isLoading: Boolean = true,
+    val loadError: Boolean = false,
     val mode: FirewallMode = FirewallMode.BLACKLIST,
     val vpnRunning: Boolean = false,
     val stopReason: VpnStopReason = VpnStopReason.NONE,
@@ -44,6 +52,7 @@ data class FirewallUiState(
     val hasBackgroundBlocking: Boolean = false,
     val query: String = "",
     val filter: FirewallFilter = FirewallFilter.ALL,
+    val selectedCategory: AppCategory? = null,
     val rows: List<FirewallAppRowUi> = emptyList(),
 )
 
@@ -56,20 +65,15 @@ class FirewallViewModel(private val container: AppContainer) : ViewModel() {
     val uiState: StateFlow<FirewallUiState> = _uiState.asStateFlow()
 
     private var entries: List<FirewallAppEntry> = emptyList()
+    private val pendingEdits = ConcurrentHashMap<String, FirewallRule>()
+    private val writeMutex = Mutex()
     private val iconCache = HashMap<String, ImageBitmap?>()
     private val iconLoading = HashSet<String>()
+    private var observeJob: Job? = null
+    private var rebuildJob: Job? = null
 
     init {
-        viewModelScope.launch {
-            container.firewallRepository.observeView().collect { view ->
-                entries = view.entries
-                _uiState.update { state ->
-                    state.copy(mode = view.mode, isLoading = false)
-                }
-                rebuild()
-                loadMissingIcons(view.entries)
-            }
-        }
+        startObservingRules()
         viewModelScope.launch {
             container.vpnController.state.collect { vpn ->
                 _uiState.update { state ->
@@ -81,6 +85,42 @@ class FirewallViewModel(private val container: AppContainer) : ViewModel() {
                 }
             }
         }
+    }
+
+    private fun startObservingRules() {
+        observeJob?.cancel()
+        _uiState.update { it.copy(isLoading = true, loadError = false) }
+        observeJob = viewModelScope.launch {
+            try {
+                container.firewallRepository.observeView().collect { view ->
+                    entries = if (pendingEdits.isEmpty()) {
+                        view.entries
+                    } else {
+                        view.entries.map { entry ->
+                            val pending = pendingEdits[entry.packageName]
+                            if (pending != null) {
+                                entry.copy(rule = pending, hasExplicitRule = true)
+                            } else {
+                                entry
+                            }
+                        }
+                    }
+                    _uiState.update { state ->
+                        state.copy(mode = view.mode, isLoading = false, loadError = false)
+                    }
+                    rebuildAsync()
+                    loadMissingIcons(view.entries)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                _uiState.update { it.copy(isLoading = false, loadError = true) }
+            }
+        }
+    }
+
+    fun retryLoad() {
+        startObservingRules()
     }
 
     fun onScreenResumed() {
@@ -103,6 +143,52 @@ class FirewallViewModel(private val container: AppContainer) : ViewModel() {
         if (_uiState.value.filter == filter) return
         _uiState.update { it.copy(filter = filter) }
         rebuild()
+    }
+
+    fun setCategory(category: AppCategory?) {
+        if (_uiState.value.selectedCategory == category) return
+        _uiState.update { it.copy(selectedCategory = category) }
+        rebuild()
+    }
+
+    fun setCategoryMobileAllowed(allowMobile: Boolean) {
+        val category = _uiState.value.selectedCategory ?: return
+        val mode = _uiState.value.mode
+        val now = System.currentTimeMillis()
+        val updatedRules = FirewallCategoryBulkPolicy.buildBulkMobileRules(
+            entries = entries,
+            category = category,
+            allowMobile = allowMobile,
+            mode = mode,
+            nowMs = now,
+        )
+        if (updatedRules.isEmpty()) return
+        val byPackage = updatedRules.associateBy { it.packageName }
+        for (rule in updatedRules) {
+            pendingEdits[rule.packageName] = rule
+        }
+        entries = entries.map { entry ->
+            val updated = byPackage[entry.packageName]
+            if (updated != null) {
+                entry.copy(rule = updated, hasExplicitRule = true)
+            } else {
+                entry
+            }
+        }
+        rebuild()
+        viewModelScope.launch {
+            writeMutex.withLock {
+                try {
+                    container.firewallRepository.upsertRules(updatedRules)
+                } finally {
+                    for (rule in updatedRules) {
+                        if (pendingEdits[rule.packageName] == rule) {
+                            pendingEdits.remove(rule.packageName)
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fun setMode(mode: FirewallMode) {
@@ -184,61 +270,84 @@ class FirewallViewModel(private val container: AppContainer) : ViewModel() {
         if (index < 0) return
         val entry = entries[index]
         val newRule = transform(entry)
+        pendingEdits[packageName] = newRule
         val mutable = entries.toMutableList()
         mutable[index] = entry.copy(rule = newRule, hasExplicitRule = true)
         entries = mutable
         rebuild()
         viewModelScope.launch {
-            container.firewallRepository.upsertRule(newRule)
+            writeMutex.withLock {
+                try {
+                    container.firewallRepository.upsertRule(newRule)
+                } finally {
+                    if (pendingEdits[packageName] == newRule) {
+                        pendingEdits.remove(packageName)
+                    }
+                }
+            }
         }
     }
 
     private fun rebuild() {
-        val state = _uiState.value
-        val mode = state.mode
-        val query = state.query.trim().lowercase()
-        val filtered = entries.filter { entry ->
-            val passesFilter = when (state.filter) {
-                FirewallFilter.ALL -> true
-                FirewallFilter.SYSTEM -> entry.isSystemApp
-                FirewallFilter.BLOCKED -> isBlockedOnAnyNetwork(entry.rule, mode)
-            }
-            if (!passesFilter) return@filter false
-            if (query.isEmpty()) return@filter true
-            entry.label.lowercase().contains(query)
-        }.sortedWith(
-            compareBy<FirewallAppEntry> { it.isSystemApp }
-                .thenBy { it.label.lowercase() }
-                .thenBy { it.packageName },
-        )
+        rebuildJob?.cancel()
+        rebuildJob = viewModelScope.launch {
+            rebuildAsync()
+        }
+    }
 
-        val rows = filtered.map { entry ->
-            val rule = entry.rule
-            val allowWifi = if (mode == FirewallMode.WHITELIST) {
-                rule.whitelistAllowed && rule.allowWifi
-            } else {
-                rule.allowWifi
-            }
-            val allowMobile = if (mode == FirewallMode.WHITELIST) {
-                rule.whitelistAllowed && rule.allowMobile
-            } else {
-                rule.allowMobile
-            }
-            FirewallAppRowUi(
-                packageName = entry.packageName,
-                label = entry.label,
-                isSystemApp = entry.isSystemApp,
-                allowWifi = allowWifi,
-                allowMobile = allowMobile,
-                blockBackground = rule.blockBackground,
-                icon = iconCache[entry.packageName],
+    private suspend fun rebuildAsync() {
+        val state = _uiState.value
+        val snapshotEntries = entries
+        val snapshotIcons = HashMap(iconCache)
+        val computed = withContext(Dispatchers.Default) {
+            val mode = state.mode
+            val query = state.query.trim().lowercase()
+            val byCategory = FirewallCategoryBulkPolicy.filterByCategory(snapshotEntries, state.selectedCategory)
+            val filtered = byCategory.filter { entry ->
+                val passesFilter = when (state.filter) {
+                    FirewallFilter.ALL -> true
+                    FirewallFilter.SYSTEM -> entry.isSystemApp
+                    FirewallFilter.BLOCKED -> isBlockedOnAnyNetwork(entry.rule, mode)
+                }
+                if (!passesFilter) return@filter false
+                if (query.isEmpty()) return@filter true
+                entry.label.lowercase().contains(query)
+            }.sortedWith(
+                compareBy<FirewallAppEntry> { it.isSystemApp }
+                    .thenBy { it.label.lowercase() }
+                    .thenBy { it.packageName },
             )
+
+            val rows = filtered.map { entry ->
+                val rule = entry.rule
+                val allowWifi = if (mode == FirewallMode.WHITELIST) {
+                    rule.whitelistAllowed && rule.allowWifi
+                } else {
+                    rule.allowWifi
+                }
+                val allowMobile = if (mode == FirewallMode.WHITELIST) {
+                    rule.whitelistAllowed && rule.allowMobile
+                } else {
+                    rule.allowMobile
+                }
+                FirewallAppRowUi(
+                    packageName = entry.packageName,
+                    label = entry.label,
+                    isSystemApp = entry.isSystemApp,
+                    allowWifi = allowWifi,
+                    allowMobile = allowMobile,
+                    blockBackground = rule.blockBackground,
+                    icon = snapshotIcons[entry.packageName],
+                )
+            }
+            val hasBg = snapshotEntries.any { entry -> entry.rule.blockBackground }
+            rows to hasBg
         }
 
         _uiState.update {
             it.copy(
-                rows = rows,
-                hasBackgroundBlocking = entries.any { entry -> entry.rule.blockBackground },
+                rows = computed.first,
+                hasBackgroundBlocking = computed.second,
             )
         }
     }
@@ -254,16 +363,18 @@ class FirewallViewModel(private val container: AppContainer) : ViewModel() {
             .filter { pkg -> !iconCache.containsKey(pkg) && iconLoading.add(pkg) }
         if (missing.isEmpty()) return
         viewModelScope.launch {
-            val loaded = withContext(Dispatchers.IO) {
-                missing.map { pkg ->
-                    pkg to container.appCatalogProvider.loadIcon(pkg)
+            for (batch in missing.chunked(30)) {
+                val loaded = withContext(Dispatchers.IO) {
+                    batch.map { pkg ->
+                        pkg to container.appCatalogProvider.loadIcon(pkg)
+                    }
                 }
+                for ((pkg, icon) in loaded) {
+                    iconCache[pkg] = icon
+                    iconLoading.remove(pkg)
+                }
+                rebuildAsync()
             }
-            for ((pkg, icon) in loaded) {
-                iconCache[pkg] = icon
-                iconLoading.remove(pkg)
-            }
-            rebuild()
         }
     }
 

@@ -13,7 +13,8 @@ import java.net.URI
 object AppVersionPolicy {
 
     private const val MAX_PART = 99
-    private const val VERSION_CODE_MULTIPLIER = 100
+    private const val MAJOR_MULTIPLIER = 10_000L
+    private const val MAX_SAFE_MAJOR = Int.MAX_VALUE.toLong() / MAJOR_MULTIPLIER
 
     private val VERSION_REGEX = Regex("^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)$")
     private val SHA256_REGEX = Regex("^[0-9a-fA-F]{64}$")
@@ -30,10 +31,10 @@ object AppVersionPolicy {
         val major = match.groupValues[1].toLongOrNull() ?: return null
         val minor = match.groupValues[2].toLongOrNull() ?: return null
         val patch = match.groupValues[3].toLongOrNull() ?: return null
-        if (major < 1L || minor !in 0L..MAX_PART.toLong() || patch !in 0L..MAX_PART.toLong()) {
+        if (major !in 1L..MAX_SAFE_MAJOR || minor !in 0L..MAX_PART.toLong() || patch !in 0L..MAX_PART.toLong()) {
             return null
         }
-        val code = major * 10000L + minor * 100L + patch
+        val code = major * MAJOR_MULTIPLIER + minor * 100L + patch
         if (code > Int.MAX_VALUE) return null
         return code.toInt()
     }

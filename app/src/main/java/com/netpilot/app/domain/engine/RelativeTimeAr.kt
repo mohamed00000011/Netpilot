@@ -3,6 +3,7 @@ package com.netpilot.app.domain.engine
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.time.temporal.ChronoUnit
 
 /**
  * Natural Arabic relative time for "last connected" labels (docs/06-ui-screens.md).
@@ -30,7 +31,7 @@ object RelativeTimeAr {
             thenDate == today -> "اليوم ${then.format(timeFormatter)}"
             thenDate == today.minusDays(1) -> "أمس ${then.format(timeFormatter)}"
             else -> {
-                val days = diffMs / 86_400_000L
+                val days = ChronoUnit.DAYS.between(thenDate, today).coerceAtLeast(2L)
                 if (days < 30L) "منذ $days يوم" else then.format(dateFormatter)
             }
         }

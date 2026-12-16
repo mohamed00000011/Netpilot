@@ -4,11 +4,13 @@ import android.content.Context
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import com.netpilot.app.data.local.db.dao.AnomalyEventDao
 import com.netpilot.app.data.local.db.dao.AppLastSeenDao
 import com.netpilot.app.data.local.db.dao.DataPackageDao
 import com.netpilot.app.data.local.db.dao.FirewallRuleDao
+import com.netpilot.app.data.local.db.dao.NetworkSpeedRuleDao
 import com.netpilot.app.data.local.db.dao.PackageAlertLogDao
 import com.netpilot.app.data.local.db.dao.SpeedPresetDao
 import com.netpilot.app.data.local.db.dao.TrafficSyncCursorDao
@@ -17,6 +19,7 @@ import com.netpilot.app.data.local.db.entities.AnomalyEventEntity
 import com.netpilot.app.data.local.db.entities.AppLastSeenEntity
 import com.netpilot.app.data.local.db.entities.DataPackageEntity
 import com.netpilot.app.data.local.db.entities.FirewallRuleEntity
+import com.netpilot.app.data.local.db.entities.NetworkSpeedRuleEntity
 import com.netpilot.app.data.local.db.entities.PackageAlertLogEntity
 import com.netpilot.app.data.local.db.entities.SpeedPresetEntity
 import com.netpilot.app.data.local.db.entities.TrafficSyncCursorEntity
@@ -32,8 +35,9 @@ import com.netpilot.app.data.local.db.entities.UsageSnapshotEntity
         AnomalyEventEntity::class,
         PackageAlertLogEntity::class,
         TrafficSyncCursorEntity::class,
+        NetworkSpeedRuleEntity::class,
     ],
-    version = 1,
+    version = 2,
     exportSchema = true,
 )
 abstract class NetpilotDatabase : RoomDatabase() {
@@ -46,9 +50,30 @@ abstract class NetpilotDatabase : RoomDatabase() {
     abstract fun anomalyEventDao(): AnomalyEventDao
     abstract fun packageAlertLogDao(): PackageAlertLogDao
     abstract fun trafficSyncCursorDao(): TrafficSyncCursorDao
+    abstract fun networkSpeedRuleDao(): NetworkSpeedRuleDao
 
     companion object {
         const val DATABASE_NAME = "netpilot.db"
+
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `network_speed_rules` (
+                        `networkKey` TEXT NOT NULL,
+                        `displayName` TEXT NOT NULL,
+                        `networkType` TEXT NOT NULL,
+                        `speedLimitEnabled` INTEGER NOT NULL,
+                        `downloadLimitKbps` INTEGER NOT NULL,
+                        `uploadLimitKbps` INTEGER NOT NULL,
+                        `configuredByUser` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`networkKey`)
+                    )
+                    """.trimIndent(),
+                )
+            }
+        }
 
         fun create(context: Context): NetpilotDatabase =
             Room.databaseBuilder(
@@ -56,6 +81,7 @@ abstract class NetpilotDatabase : RoomDatabase() {
                 NetpilotDatabase::class.java,
                 DATABASE_NAME,
             )
+                .addMigrations(MIGRATION_1_2)
                 .addCallback(SeedCallback)
                 .build()
     }

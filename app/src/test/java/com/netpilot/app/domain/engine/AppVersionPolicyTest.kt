@@ -29,6 +29,10 @@ class AppVersionPolicyTest {
         assertNull(AppVersionPolicy.versionCodeFor("1.0.-1"))
         assertNull(AppVersionPolicy.versionCodeFor(""))
         assertNull(AppVersionPolicy.versionCodeFor("1.01.0"))
+        // 64-bit signed Long overflow and > Int.MAX_VALUE guards
+        assertNull(AppVersionPolicy.versionCodeFor("1844674407370956.0.0"))
+        assertNull(AppVersionPolicy.versionCodeFor("214749.0.0"))
+        assertEquals(2_147_483_647, AppVersionPolicy.versionCodeFor("214748.36.47"))
     }
 
     @Test

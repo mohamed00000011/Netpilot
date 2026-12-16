@@ -1,6 +1,6 @@
 # تصميم محرك الـ VPN والتحكم في الشبكة — `Netpilot` ⚡🛡️
 
-> يجمع `NetpilotVpnService` بين **جدار الحماية**، **حظر الخلفية**، **تحديد السرعة**، و**تسجيل آخر اتصال دقيق** في نفق محلي واحد (`10.111.222.1/32`).
+> يجمع `NetpilotVpnService` بين **جدار الحماية**، **حظر الخلفية**، و**تحديد السرعة** في نفق محلي واحد (`10.111.222.1/32`).
 
 ---
 
@@ -8,7 +8,7 @@
 
 لتحقيق أفضل أداء وأقل استهلاك بطارية، يعمل `NetpilotVpnService` بأحد وضعين تلقائياً:
 
-- **آلة العمل في كل الأوضاع:** يُستثنى تطبيق `Netpilot` نفسه دائماً عبر `addDisallowedApplication(BuildConfig.APPLICATION_ID)` في **جميع** الأوضاع (`Bypass-All`، `Firewall-Only`، و`Shaper`) لمنع الدوران اللانهائي.
+- **آلة العمل في كل الأوضاع:** يُستثنى تطبيق `Netpilot` نفسه دائماً عبر `addDisallowedApplication(BuildConfig.APPLICATION_ID)` في **جميع** الأوضاع (`Bypass-All`، `Firewall-Only`، و`Shaper`) لمنع الدوران اللانهائي، كما يُستثنى `FirewallPolicy.SELF_PACKAGE_NAME` في تقييم الجدار ويربط `AppUpdateManager` طلبات التحديث بالشبكة الفيزيائية غير الـ VPN المتحقَّق منها عند توفرها حتى يعمل التحقق والتنزيل حتى عند حظر كل التطبيقات (مثل وضع القائمة البيضاء `Whitelist`). وأثناء فتح مثبّت النظام لتحديث التطبيق فقط (`TemporaryInstallerBypass` في الذاكرة فقط)، تُضاف حزم مثبّت الحزم وفاحص الأمان المكتشَفة على الجهاز مؤقتاً إلى استثناء الجدار و`addDisallowedApplication` (حتى عند تفعيل محدد السرعة، مع إعفاء `UID 1000` مؤقتاً من التقييد بالسرعة داخل `TunForwarder` طوال نافذة التثبيت) وتُنتظر جاهزية النفق قبل إطلاق المثبّت حتى لا يتعطّل فحص الأمان (`Scanning...`)، ثم يُعاد تطبيق القواعد الأصلية فور العودة للتطبيق أو انتهاء المهلة أو التحديث.
 
 ### الوضع الأول: وضع التمرير السريع (`Firewall-Only Mode` — تحديد السرعة مغلق)
 - **آلية العمل:**
@@ -16,7 +16,8 @@
   - النتيجة: تمر هذه التطبيقات مباشرة عبر نظام أندرويد **بدون دخول الـ VPN** ← سرعة كاملة 100% واستهلاك بطارية شبه معدوم.
   - التطبيقات **المحظورة** تدخل حزمها إلى واجهة الـ `TUN` ليتم رفضها فوراً بـ **`TCP RST`** (لحزم TCP) أو **`ICMPv4/v6 Unreachable`** (لحزم UDP) بدلاً من الإسقاط الصامت لتجنب تعليق التطبيقات واستنزاف البطارية.
   - التطبيقات التي عليها **`blockInBackground = true`** تدخل هي أيضاً نفق الـ `TUN` وتمر عبر نواة **`Userspace TCP/UDP Forwarder`** (بدون `TokenBucket` في هذا الوضع): إذا كان التطبيق في الخلفية يُرفض اتصاله بـ `TCP RST`/`ICMP Unreachable`، وإذا كان في الواجهة يُمرّر فوراً عبر السوكيت المحمي — وذلك لحظياً من الذاكرة (`ConcurrentHashMap`) دون إعادة بناء الـ `TUN` (`establish()`).
-  - *(حالة خاصة)*: إذا فعّل المستخدم `Always-on VPN` من إعدادات النظام مع إيقاف الجدار ومحدد السرعة من داخل التطبيق، يعمل النفق في وضع `Bypass-All` (`addDisallowedApplication` لكل التطبيقات).
+  - *(حالة خاصة)*: إذا فعّل المستخدم `Always-on VPN` من إعدادات النظام (`VpnService.isAlwaysOn` على API 29+) مع إيقاف الجدار ومحدد السرعة من داخل التطبيق، يبقى النفق في وضع `Bypass-All` (`addDisallowedApplication` لكل التطبيقات المسموحة) حتى لا ينقطع الإنترنت مع قفل Always-On.
+  - لا تُمرَّر المعرفات الصناعية للتطبيقات المستنسخة (`clone:<uid>:<pkg>`) إلى `addDisallowedApplication`، وتُحلَّ حزم الـ `UID` الثانوي عبر `AppCatalogProvider` حتى تُطبَّق قواعد الملف الثانوي عند مرور حزمه داخل النفق.
 
 ### الوضع الثاني: وضع التحكم في السرعة (`Shaper + Firewall Mode` — تحديد السرعة مفعل)
 - **آلية العمل:**
@@ -25,7 +26,7 @@
     - يستخرج المحرك الـ `UID` الخاص بالاتصال عبر:
       - **Android 10+ (API 29+):** `ConnectivityManager.getConnectionOwnerUid()`.
       - **Android 8.0–9.0 (API 26–28):** قراءة وتحليل جداول `/proc/net/tcp` و `/proc/net/tcp6` و `/proc/net/udp` و `/proc/net/udp6` ومطابقة عنوان ومنفذ المصدر/الوجهة (مع تحويل عناوين IPv4-mapped IPv6 بصيغة `0000000000000000FFFF0000xxxxxxxx` بترتيب Little-Endian) واستخدام Cache قصير الأمد لتقليل قراءة `/proc`.
-      - **سياسة الـ `UID` غير المعروف (`-1`) و`Private DNS`:** في وضع `Blacklist` يُسمح بالحزمة مؤقتاً؛ وفي `Whitelist` يُسمح لـ `UID -1` / `UID 0` / `AID_DNS (1051)` بحزم DNS (`UDP/53` و`TCP/853` لـ Private DNS DoT) ويُرفض ما عداه.
+      - **سياسة الـ `UID` غير المعروف (`-1`) و`Private DNS`:** في وضع `Blacklist` يُسمح بالحزمة مؤقتاً؛ وفي `Whitelist` يُسمح لـ `UID -1` / `UID 0` / `AID_DNS (1051)` بحزم DNS (`UDP/53` و`TCP/53` و`TCP/853` لـ Private DNS DoT) ويُرفض ما عداه.
     - **جدول تقييم القواعد (`Blacklist` vs `Whitelist`):** في `Blacklist` يُسمح بالتطبيق ما لم توجد قاعدة منع صريحة؛ في `Whitelist` يُمنع التطبيق ما لم توجد قاعدة سماح صريحة في `firewall_rules` (أو كان ضمن استثناءات النظام الافتراضية المسموحة).
     - يفحص قواعد جدار الحماية + حالة الخلفية: إذا كان محظوراً ← يُرفض الاتصال بـ `TCP RST` أو `ICMP Unreachable`.
     - إذا كان مسموحاً ← يفتح سوكيت خارجي محمي عبر `VpnService.protect(socket)`.
@@ -66,9 +67,69 @@
 ## 5) المواصفات البروتوكولية للـ `Userspace TCP/UDP Forwarder`
 - **إعداد `VpnService.Builder`:** `setMtu(1500)`، `addAddress("10.111.222.1", 32)`، `addRoute("0.0.0.0", 0)`، وإضافة عنوان ومسار `IPv6` (`fd00:1:fd00:1:fd00:1:fd00:1/128` و`::/0`) **فقط** عندما تدعم الشبكة الفيزيائية النشطة IPv6 في `LinkProperties` (أو إرجاع `ICMPv6 Unreachable` فوراً عند `ENETUNREACH`)، وقراءة DNS الشبكة عبر `LinkProperties.dnsServers` (مع `8.8.8.8` كاحتياطي).
 - **تحليل الحزم والـ Checksum:** فحص `IPv4` (`IHL`) و`IPv6` (`40B header`)، وحساب **IPv4 Header Checksum** و**TCP/UDP Pseudo-Header Checksum** و**ICMPv4/v6 Checksum** بدقة قبل الكتابة للـ `TUN`. حزمة الرفض: TCP ← `RST`/`RST+ACK`، UDP ← `ICMPv4 Type 3 Code 13` / `ICMPv6 Type 1 Code 1`.
-- **آلة حالات TCP (`TcpSession`):** مفتاح `(protocol=6, srcIp, srcPort, dstIp, dstPort)`، حالات `SYN_RECEIVED -> ESTABLISHED -> FIN_WAIT/CLOSE_WAIT -> CLOSED` عبر `SocketChannel` غير معطل (`protect`)، تتبع `seq/ack/receiveWindow` مع دعم **TCP Window Scale (RFC 7323)** و**MSS clamping** (`1460` لـ IPv4 / `1440` لـ IPv6)، ومهل زمنية (`SYN=10s`, `ESTABLISHED idle=300s`, `FIN=10s`).
-- **جدول `UDP NAT`:** مفتاح `(protocol=17, srcIp, srcPort, dstIp, dstPort)` عبر `DatagramChannel` محمي، بمهلة `30s` لـ DNS (`53`) و`60s` لباقي UDP، وبحد أقصى `512` جلسة متزامنة (طرد الأقدم LRU لمنع استنفاد File Descriptors).
+- **آلة حالات TCP (`TcpSession`):** مفتاح `(protocol=6, srcIp, srcPort, dstIp, dstPort)`، حالات `SYN_RECEIVED -> ESTABLISHED -> FIN_WAIT/CLOSE_WAIT -> CLOSED` عبر `SocketChannel` غير معطل (`protect`)، تتبع `seq/ack/receiveWindow` مع دعم **TCP Window Scale (RFC 7323)** و**MSS clamping** (`1460` لـ IPv4 / `1440` لـ IPv6)، ومهل زمنية (`SYN=10s`, `ESTABLISHED idle=300s`, `FIN=10s`). الحد الأقصى للجلسات المتزامنة `512` (تُرفض الزيادة بـ `RST`)، ومقاطع `unacked` محدودة بـ `256 KB` لكل جلسة (v1.0.9).
+- **جدول `UDP NAT`:** مفتاح `(protocol=17, srcIp, srcPort, dstIp, dstPort)` عبر `DatagramChannel` محمي، بمهلة `30s` لـ DNS (`53`) و`60s` لباقي UDP، وبحد أقصى `512` جلسة متزامنة (طرد الأقدم LRU لمنع استنفاد File Descriptors)، وطابور انتظار لكل اتجاه محدود بـ `32` حزمة (v1.0.9).
 - **نموذج الخيوط وإعادة البناء (`Re-establish`):**
   - 3 خيوط متعاونات: `TunReaderThread` (`32 KB` buffer) ← `NioSelectorThread` (`Selector.select(nextWakeupMs)`) ← `TunWriterThread` (`BlockingQueue` تسلسلي).
   - يُستدعى `rebuildTun()` (`establish()`) عند تغيير وضع التشغيل (`Bypass-All` / `Firewall-Only` / `Shaper`)، أو تغيّر مجموعة `disallowedPackages` في `Firewall-Only`، أو تبدّل الشبكة الفيزيائية (`Wi-Fi <-> Mobile`) لتحديث `dnsServers` وحالة IPv6.
   - عند حظر `UID` أو دخوله الخلفية مع `blockInBackground = true`، يُغلق `NioSelectorThread` كل سوكيتاته النشطة فوراً ويرسل `RST` للعميل.
+
+---
+
+## 6) تحديثات v1.0.5 (ثبات المحرك وإعادة بناء الـ DNS)
+
+### 6.1 إنهاء تعليق محدد السرعة (`TokenBucketTrafficShaper`)
+- تتحقق `isDownloadThrottled()` و`isUploadThrottled()` و`nextWakeupDelayMs()` من `timeProvider() >= wakeAtNs` وتصفّر `wakeAtNs = 0L` تلقائياً عند انتهاء المهلة، حتى لو لم يصل أي استهلاك جديد.
+- يمنع ذلك بقاء جلسات TCP/UDP معلّقة بعد انقضاء `waitNanos` عندما لا يعيد المحرك جدولة القراءة/الكتابة في اللحظة نفسها.
+
+### 6.2 إعادة بناء النفق عند تغيّر DNS أو دعم IPv6
+- يتتبع `NetpilotVpnService` قيمتي `currentDnsServers` و`currentIpv6Supported` من آخر `establish()`.
+- عند تبدّل الشبكة (`onAvailable` / `onLost` / `onCapabilitiesChanged` / `onLinkPropertiesChanged`) يستبعد `detectNetworkInfo()` شبكات `TRANSPORT_VPN` دائماً لقراءة الشبكة الفيزيائية الحقيقية لا واجهة `tun0`، ويعيد بناء النفق إذا تغيّرت خوادم DNS أو تغيّرت أهلية IPv6 حتى لا تنقطع ترجمة الأسماء أو يتسرب IPv6 بعد التبديل.
+- يُحسب قرار الإيقاف (`shouldStop`) قبل `rebuildTunnel()`؛ فإذا أغلق المستخدم تحديد السرعة ولم تبقَ قواعد حظر نشطة (ولم يكن `Always-On` مفعلاً)، تُتخطى إعادة البناء ويُوقف النفق مباشرة (ويُمرَّر `lastStartId` إلى `stopSelf(startId)` لتجنب سباق إعادة التشغيل).
+
+### 6.3 استمرار الحماية بعد إعادة تشغيل الخدمة
+- لا تُصفَّر `vpnWasActive` / `vpnEnabledDesired` في `onDestroy()` إلا عند إيقاف صريح من المستخدم (`ACTION_STOP`). إعادة إنشاء الخدمة أو إيقافها من النظام لا يمحو رغبة المستخدم، فيستطيع `BootReceiver` استعادة الحماية.
+- `BootReceiver` يفعّل الاستعادة أيضاً عند وجود قواعد جدار حماية نشطة (منع Wi-Fi أو الموبايل أو الخلفية، أو وضع `Whitelist`)، وليس فقط عند تفعيل تحديد السرعة.
+
+### 6.5 استهلاك البطارية واستقرار الخدمة (v1.0.6 + التدقيق العميق)
+- **مهلة انتظار ديناميكية لحلقة `Selector`:** (`TunLoopPolicy.selectTimeoutMs`) عند وجود حزم واردة في `inbound` يُستدعى `sel.selectNow()` فوراً دون تعليق؛ وعند خلو الجلسات تماماً ينتظر الـ `Selector` دون مؤقت دوري (`select(0)` حتى `wakeup()` من خيط القراءة) وخيط الكتابة ينتظر عبر `outbound.take()` أثناء التشغيل لمنع استيقاظ المعالج في Doze. وعند وجود جلسات نشطة بمؤقتات تكون المهلة `200ms` (أو `nextWakeupDelayMs()` عند تقييد السرعة)، مع إغلاق الجلسات والـ `Selector` داخل `finally` وتدوير الجلسات (Round-Robin) مع أولوية حزم DNS (`53`) لمنع تجويعها عند `64 Kbps`.
+- **تشغيل متكرر للخدمة بأمان:** إذا وصَلَ `ACTION_START` ثانيةً والمحرك يعمل بالفعل، تستدعي `startVpn()` أيضاً `startForeground()` بإشعار الحالة الحالية قبل الخروج؛ لأن Android يفرض استدعاءها خلال 5 ثوانٍ من كل `startForegroundService()` وإلا أوقف الخدمة بخطأ.
+- **عرض السرعة اللحظية في الإشعار (`show_speed_in_notification`):** عند تفعيله يقرأ `NetpilotVpnService` عيّنات `TrafficStatsSampler` خاصة به كل ثانية أثناء نشاط الشاشة فقط (ويتوقف مؤقتاً عند إطفاء الشاشة لتوفير البطارية في Doze)، ويحمي استدعاء `postVpnStatusNotification` بقفل الإغلاق حتى لا يُعاد نشر الإشعار بعد `stopForeground`. عند تعطيله يعود نص الإشعار إلى «الحماية مفعّلة».
+- **حزم ICMPv6 وغير المدعومة:** تُسقط بأمان في `handleInboundPacket` (بما فيها Echo وNeighbor Discovery) دون تعليق أو تسريب؛ اتصالات TCP/UDP عبر IPv6 تُمرَّر عبر نفس الـ Forwarder أو تُرفض بـ `TCP RST` / `ICMPv6 Unreachable`.
+
+### 6.4 سلامة إغلاق TCP واسترداد التوكنات (v1.0.6)
+- **عدم قطع البيانات المخزّنة عند إغلاق الطرف الآخر:** في مهلة `FIN=10s` لا تُغلق الجلسة (`TcpFlowPolicy.shouldCloseFinSession`) ما دام في `downloadQueue` بيانات لم تُرسل أو في `unacked` مقاطع لم يُؤكّدها التطبيق؛ تُمنح مهلة تصريف قصوى `120s` (`FIN_DRAIN_TIMEOUT_MS`) ثم تُغلق الجلسة، ويظل حد إعادة الإرسال (`MAX_RETRIES`) يحمي من جلسة معلّقة. هذا يمنع اقتطاع تنزيل بطيء عند إرسال الخادم `FIN` قبل انتهاء البيانات.
+- **استرداد التوكنات عند الكتابة الجزئية/الصفرية:** `flushUpload` و`flushUdpUpload` يستردّان (`refundUpload`) التوكنات المحجوزة للبايتات التي لم يقبلها سوكيت الوجهة (كتابة غير معطّلة جزئية أو `0`)، فلا تُحتسب مرتين ولا يحدث تجويع للرفع.
+- **نافذة الاستقبال المعلَنة مع Window Scale:** تُقرَّب النافذة المعلَنة للأسفل (`TcpFlowPolicy.advertisedWindowField`) ولا تُقرَّب لأعلى أبداً، فلا تتجاوز الحد المتاح في طابور الرفع.
+- **ثبات خيط مراقبة الواجهة:** `ForegroundAppTracker.runScan` محاط بحماية `RuntimeException` حتى لا يوقف استثناء غير متوقع المهمة الدورية طوال عمر الخدمة.
+
+### 6.6 سلامة الإيقاف وإعادة التشغيل (v1.0.8)
+- **إيقاف واحد فقط (Idempotent Shutdown):** قرار بدء الإيقاف يُتخذ ذرّياً داخل `lifecycleLock`؛ أي استدعاء ثانٍ لـ `stopVpn()` أو `onDestroy()` أثناء الإيقاف لا يعيد تنظيف الخدمة مرتين.
+- **مقاومة التطبيقات المحذوفة أثناء بناء النفق:** `establishTunnel` يتجاهل `NameNotFoundException` و`RuntimeException` لكل من اسم حزمة التطبيق نفسه وحزم `disallowed`، فلا يفشل النفق بسبب تطبيق أُزيل في نفس اللحظة.
+- **فشل `protect(socket)`:** يُغلق السوكيت المحمي فوراً ويُرسل `TCP RST` أو يُسقط حزمة UDP دون فتح اتصال غير محمي.
+- **حزم DNS/IPv6 غير القياسية:** تُفلتر خوادم DNS غير الصالحة ويُتجاهل `addDnsServer` الفاشل مع الاحتفاظ بـ `8.8.8.8` كاحتياطي، وتُرفض الحزم المشوّهة أو المقطوعة في `IpParser`/`Udp.parse`/`Tcp.parse` بأمان.
+- **إلغاء المهام المجدولة:** `ForegroundAppTracker` يستخدم `ScheduledThreadPoolExecutor` مع `removeOnCancelPolicy = true` حتى لا تتراكم مهام ملغاة عند تكرار فتح/إغلاق الشاشة.
+
+### 6.7 تدقيق الضغط الطويل وتبدّل الشبكة (v1.0.9)
+- **حدود الذاكرة:** سقف `512` جلسة TCP متزامنة (رفض الجديد بـ `RST`)، وسقف `256 KB` لمقاطع `unacked` لكل جلسة عبر `TcpSession.unackedBytes` (يتوقف `pumpDownload` عند بلوغه)، وتقليص طابور انتظار UDP لكل اتجاه إلى `32` حزمة؛ جلسات UDP تُطرد LRU عند بلوغ `512`.
+- **عدم قطع الرفع عند FIN:** `maybeCloseIfDone` لا يغلق الجلسة إلا بعد تفريغ `uploadQueue` وإغلاق الإرسال (`uploadShutdown`)، ويُحسب طابور الرفع ضمن `TcpFlowPolicy.hasPendingDelivery` فلا تُقطع بيانات الرفع أثناء الخنق.
+- **تبدّل الشبكة الفوري:** `NetpilotVpnService` يستمع إلى `registerDefaultNetworkCallback` ويعيد حساب القواعد وخوادم DNS/دعم IPv6 عبر `applyConfiguration` فور `onAvailable`/`onLost`/`onCapabilitiesChanged`؛ و`MonitorViewModel` و`DashboardViewModel` يشتركان في `NetworkStateProvider.observeNetworkChanges()` (يمسك `NetworkCallback` ويرسل فقط عند تغيّر النوع أو المعرّف) لتحديث البيانات والاسم فوراً.
+
+### 6.8 استجابة فورية عند رفع السرعة وإشعار محاولات الحظر (v1.0.10)
+- **تحديث السرعة للأعلى وإلغاء التقييد:** في `TokenBucket.updateRate` عند رفع المعدل يُضبط `availableTokens = capacityBytes` بعد تحديث السعة، وفي `TokenBucketTrafficShaper.updateRates` تُصفَّر `downloadWakeAtNs`/`uploadWakeAtNs` عند تغيّر الحد، وفي `setEnabled(false)` تُصفَّر المؤقتات وتُجدَّد سعة الدلوين فوراً؛ إلى جانب ذلك يستدعي `NetpilotVpnService` بعد كل `updateRates(...)` دالة `engine?.wakeUp()`، وكذلك في `applyConfiguration` عند تغيير `speedLimitEnabled` إلى `false`.
+- **wakeUp في Forwarder:** `TunForwarder.wakeUp()` يستدعي `selector?.wakeup()` ويرفع علماً يُعالجه خيط الـ Selector فوراً بإعادة فحص `updateTcpInterest`/`updateUdpInterest` لكل الجلسات النشطة (`refreshAllInterests`) دون لمس حالة الجلسات من خيوط أخرى، ثم تُستأنف المضخة (`pumpShapedSessions`) بالرصيد الجديد.
+- **«بدون حدود»:** إطفاء التقييد مع عدم وجود قواعد حظر نشطة يُوقف الـ VPN فوراً (`shouldStop`)، ومع وجود حظر نشط يُعاد بناء النفق بإضافة التطبيقات المسموح بها إلى `addDisallowedApplication` لتتجاوز النفق بسرعة كاملة فوراً.
+
+### 6.9 تطبيق قواعد السرعة حسب الشبكة وتنبيه الشبكة الجديدة (v1.0.13)
+- عند تغيّر الشبكة (`onAvailable` / `onCapabilitiesChanged` / `onLost`) أو عند بدء الخدمة/المزامنة:
+  - تُقرأ هوية الشبكة الحالية عبر `NetworkSpeedPolicy.buildNetworkKey(networkType, identifier)` (`WIFI:<ssid>` أو `MOBILE:<subId>`؛ مع تجاهل المعرّفات غير المتاحة أو `<unknown ssid>`).
+  - إذا وُجدت قاعدة محفوظة في `network_speed_rules` بـ `configuredByUser = true`، تُحدَّث قيم `speedLimitEnabled` و`downloadLimitKbps` و`uploadLimitKbps` في `SettingsDataStore` فوراً، فيلتقطها مجمّع الإعدادات في `NetpilotVpnService` ويطبّقها لحظياً.
+  - إذا كانت الشبكة جديدة (`rule == null`) ولم يُكتم تنبيهها، لا تُعدَّل السرعة تلقائياً، ويُرسل إشعار غير مزعج عبر `NotificationHelper` بمهلة/عدم تكرار لنفس `networkKey` مع زرّي «تحديد السرعة» و«بدون حدود».
+- **حدث الرفض:** `FirewallEvaluator.blockedAttempt(uid, nowMs)` يستخدم `FirewallPolicy` لتحديد الحزمة المحظورة فعلاً وشبكتها ويتجاهل UIDs غير الصالحة/النظامية والحزم المجهولة؛ يستدعيه `TunForwarder` عند رفض TCP/UDP وفي `sweepSessions` عند إيقاف جلسة أصبحت محظورة، ثم يمرر `onBlockedAttempt(uid, packageName, networkType)` إلى الخدمة.
+- **تهدئة في الذاكرة:** `BlockedAttemptAlertGate` (طبقة `domain/engine`) يحتفظ بخريطة `(packageName, networkType) -> mutedUntilMs`: التنبيه العادي يضع تهدئة 10 دقائق، و«رفض» يضع كتم 30 دقيقة، و«سماح» يمسح التهدئة. لا يُخزن أي سجل في `Room` أو `DataStore`.
+- **إشعار تفاعلي:** `NotificationHelper.notifyBlockedAppAttempt` ينشر إشعاراً على `CHANNEL_ALERTS` بأزرار «سماح»/«رفض» توجه PendingIntent إلى `FirewallAlertActionReceiver` (`exported = false`)؛ «سماح» يحدّث قاعدة الجدار في `FirewallRepository` لتسمح بالشبكة الحالية (ويلغي حظر الخلفية إن كان هو سبب الحظر) فيُحدَّث `snapshot` ويعيد `applyConfiguration` بناء النفق تلقائياً، و«رفض» يلغي الإشعار ويكتم نفس `(packageName, networkType)` 30 دقيقة.
+
+### 6.10 حارس انقطاع الواي فاي المفاجئ (`Wi-Fi Drop -> Mobile Guard` — v1.0.14)
+- **الكشف النقي (`WifiDropGuardPolicy` في `domain/`):** يراقب الانتقال الفعلي من `NetworkType.WIFI` إلى `NetworkType.MOBILE` عندما تكون ميزة «حماية عند انقطاع الواي فاي» مفعّلة والحماية نشطة.
+- **التطبيق المؤقت بدون إفساد قاعدة الواي فاي:** يضبط خفض السرعة فوراً إلى `64 Kbps` للتحميل والرفع في `SettingsDataStore` (ويستقبله المحرك لحظياً) مع الإبقاء على قاعدة الواي فاي المحفوظة في `network_speed_rules` دون أي تعديل عليها.
+- **إشعار تفاعلي:** يُرسل إشعار على `CHANNEL_ALERTS`: «انقطع الواي فاي وتحولت لبيانات الهاتف — تم خفض السرعة إلى 64 Kbps لحماية الباقة» مع زرّي «إلغاء الخفض» (يعيد السرعة لوضع بلا حدود `0/0`) و«الوضع العادي للموبايل» (يطبق قاعدة بيانات الهاتف المحفوظة أو يعيد التقييم العادي دون خفض الحارس) عبر `WifiDropGuardActionReceiver` (`exported = false`).

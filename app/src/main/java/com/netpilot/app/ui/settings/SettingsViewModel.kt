@@ -8,6 +8,7 @@ import com.netpilot.app.BuildConfig
 import com.netpilot.app.R
 import com.netpilot.app.data.system.PermissionHelper
 import com.netpilot.app.data.update.InstallOutcome
+import com.netpilot.app.data.update.TemporaryInstallerBypass
 import com.netpilot.app.data.update.UpdateCheckFailure
 import com.netpilot.app.data.update.UpdateCheckResult
 import com.netpilot.app.data.update.UpdateDownloadFailure
@@ -28,15 +29,19 @@ sealed interface UpdateUiState {
     data class Available(val info: UpdateInfo) : UpdateUiState
     data class Downloading(val progress: Float) : UpdateUiState
     data class PermissionRequired(val info: UpdateInfo) : UpdateUiState
-    data class Error(val messageRes: Int) : UpdateUiState
+    data class Error(val messageRes: Int, val retryInfo: UpdateInfo? = null) : UpdateUiState
 }
 
 data class SettingsUiState(
     val autoStartOnBoot: Boolean = true,
     val packageAlertsEnabled: Boolean = true,
     val anomalyAlertsEnabled: Boolean = true,
+    val blockedAttemptAlertsEnabled: Boolean = true,
+    val wifiDropGuardEnabled: Boolean = true,
     val displayUnit: DisplayUnit = DisplayUnit.AUTO,
+    val showSpeedInNotification: Boolean = false,
     val ignoringBatteryOptimizations: Boolean = false,
+    val hasNotificationPermission: Boolean = true,
     val isDeletingLogs: Boolean = false,
     val currentVersionName: String = BuildConfig.VERSION_NAME,
     val updateState: UpdateUiState = UpdateUiState.Idle,
@@ -47,7 +52,11 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
 
     private val context = container.appContext
 
-    private val _uiState = MutableStateFlow(SettingsUiState())
+    private val _uiState = MutableStateFlow(
+        SettingsUiState(
+            hasNotificationPermission = PermissionHelper.hasNotificationPermission(context),
+        ),
+    )
     val uiState: StateFlow<SettingsUiState> = _uiState.asStateFlow()
 
     init {
@@ -68,21 +77,44 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
             }
         }
         viewModelScope.launch {
+            settings.blockedAttemptAlertsEnabled.collect { enabled ->
+                _uiState.update { it.copy(blockedAttemptAlertsEnabled = enabled) }
+            }
+        }
+        viewModelScope.launch {
+            settings.wifiDropGuardEnabled.collect { enabled ->
+                _uiState.update { it.copy(wifiDropGuardEnabled = enabled) }
+            }
+        }
+        viewModelScope.launch {
             settings.displayUnit.collect { unit ->
                 _uiState.update { it.copy(displayUnit = unit) }
+            }
+        }
+        viewModelScope.launch {
+            settings.showSpeedInNotification.collect { enabled ->
+                _uiState.update { it.copy(showSpeedInNotification = enabled) }
             }
         }
     }
 
     fun onScreenResumed() {
         val ignoring = PermissionHelper.isIgnoringBatteryOptimizations(context)
-        _uiState.update { it.copy(ignoringBatteryOptimizations = ignoring) }
+        val notificationsGranted = PermissionHelper.hasNotificationPermission(context)
+        _uiState.update {
+            it.copy(
+                ignoringBatteryOptimizations = ignoring,
+                hasNotificationPermission = notificationsGranted,
+            )
+        }
         val updateState = _uiState.value.updateState
-        if (updateState is UpdateUiState.PermissionRequired &&
+        val pending = (updateState as? UpdateUiState.PermissionRequired)?.info
+            ?: container.updateStateHolder.pendingInstallUpdate.value
+        if (pending != null &&
             container.appUpdateManager.hasDownloadedUpdate() &&
             container.appUpdateManager.canRequestPackageInstalls()
         ) {
-            finishInstall(updateState.info)
+            viewModelScope.launch { finishInstall(pending) }
         }
     }
 
@@ -98,6 +130,7 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
             } catch (_: Exception) {
                 UpdateCheckResult.Failed(UpdateCheckFailure.NETWORK)
             }
+            container.updateStateHolder.syncFromManualCheck(result)
             _uiState.update { state ->
                 state.copy(
                     updateState = when (result) {
@@ -118,6 +151,7 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
 
     fun downloadAndInstallUpdate() {
         val info = (_uiState.value.updateState as? UpdateUiState.Available)?.info ?: return
+        container.updateStateHolder.setPendingInstallUpdate(info)
         viewModelScope.launch {
             _uiState.update { it.copy(updateState = UpdateUiState.Downloading(0f)) }
             val result = try {
@@ -140,17 +174,28 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
                 is UpdateDownloadResult.Failed -> _uiState.update { state ->
                     state.copy(
                         updateState = UpdateUiState.Error(
-                            when (result.reason) {
+                            messageRes = when (result.reason) {
                                 UpdateDownloadFailure.NETWORK -> R.string.settings_update_error_network
                                 UpdateDownloadFailure.CHECKSUM_MISMATCH -> R.string.settings_update_error_checksum
                                 UpdateDownloadFailure.INVALID_URL,
                                 UpdateDownloadFailure.IO,
                                 -> R.string.settings_update_error_download
                             },
+                            retryInfo = info,
                         ),
                     )
                 }
             }
+        }
+    }
+
+    fun retryDownloadUpdate() {
+        val retryInfo = (_uiState.value.updateState as? UpdateUiState.Error)?.retryInfo
+        if (retryInfo != null) {
+            _uiState.update { it.copy(updateState = UpdateUiState.Available(retryInfo)) }
+            downloadAndInstallUpdate()
+        } else {
+            checkForUpdates()
         }
     }
 
@@ -162,19 +207,33 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
         }
     }
 
-    private fun finishInstall(info: UpdateInfo) {
-        when (container.appUpdateManager.installDownloadedUpdate()) {
-            InstallOutcome.INSTALLER_OPENED -> _uiState.update {
-                it.copy(
-                    updateState = UpdateUiState.Idle,
-                    messageRes = R.string.settings_update_install_opened,
-                )
+    private suspend fun finishInstall(info: UpdateInfo) {
+        val packages = TemporaryInstallerBypass.discoverInstalledPackages(context)
+        if (packages.isNotEmpty()) {
+            val generation = container.temporaryInstallerBypass.activateAndAwaitApplied(packages)
+            container.temporaryInstallerBypass.markInstallerLaunched(generation)
+        }
+        when (container.appUpdateManager.installDownloadedUpdate(info.sha256)) {
+            InstallOutcome.INSTALLER_OPENED -> {
+                container.updateStateHolder.setPendingInstallUpdate(null)
+                _uiState.update {
+                    it.copy(
+                        updateState = UpdateUiState.Idle,
+                        messageRes = R.string.settings_update_install_opened,
+                    )
+                }
             }
-            InstallOutcome.PERMISSION_SETTINGS_OPENED -> _uiState.update {
-                it.copy(updateState = UpdateUiState.PermissionRequired(info))
+            InstallOutcome.PERMISSION_SETTINGS_OPENED -> {
+                container.updateStateHolder.setPendingInstallUpdate(info)
+                _uiState.update {
+                    it.copy(updateState = UpdateUiState.PermissionRequired(info))
+                }
             }
-            InstallOutcome.FAILED -> _uiState.update {
-                it.copy(updateState = UpdateUiState.Error(R.string.settings_update_error_install))
+            InstallOutcome.FAILED -> {
+                container.updateStateHolder.setPendingInstallUpdate(null)
+                _uiState.update {
+                    it.copy(updateState = UpdateUiState.Error(R.string.settings_update_error_install))
+                }
             }
         }
     }
@@ -191,8 +250,25 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
         viewModelScope.launch { container.settingsRepository.setAnomalyAlertsEnabled(enabled) }
     }
 
+    fun setBlockedAttemptAlertsEnabled(enabled: Boolean) {
+        viewModelScope.launch { container.settingsRepository.setBlockedAttemptAlertsEnabled(enabled) }
+    }
+
+    fun setWifiDropGuardEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            container.settingsRepository.setWifiDropGuardEnabled(enabled)
+            if (!enabled) {
+                container.networkSpeedCoordinator.clearGuardIfActive()
+            }
+        }
+    }
+
     fun setDisplayUnit(unit: DisplayUnit) {
         viewModelScope.launch { container.settingsRepository.setDisplayUnit(unit) }
+    }
+
+    fun setShowSpeedInNotification(enabled: Boolean) {
+        viewModelScope.launch { container.settingsRepository.setShowSpeedInNotification(enabled) }
     }
 
     /**
@@ -206,12 +282,10 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
             val verified = try {
                 val packagesBefore = container.packageRepository.getPackages().size
                 val rulesBefore = container.firewallRepository.getRules().size
-                container.trafficSyncManager.deleteAllUsageLogs()
-                val now = System.currentTimeMillis()
-                val remaining = container.usageRepository.queryUsage(0L, now + 1L, null)
+                val cleared = container.trafficSyncManager.deleteAllUsageLogs()
                 val packagesAfter = container.packageRepository.getPackages().size
                 val rulesAfter = container.firewallRepository.getRules().size
-                remaining.isEmpty() && packagesAfter == packagesBefore && rulesAfter == rulesBefore
+                cleared && packagesAfter == packagesBefore && rulesAfter == rulesBefore
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {

@@ -4,7 +4,7 @@
 
 ---
 
-## 1) مراحل التنفيذ (`M0 .. M5`)
+## 1) مراحل التنفيذ (`M0 .. M6`)
 
 ### المرحلة `M0`: تأسيس المشروع والبيئة (Foundation)
 - إنشاء هيكل مشروع Android (`namespace = "com.netpilot.app"`, `applicationId = "com.netpilot.app"`) بالإصدارات المحددة في `gradle/libs.versions.toml`:
@@ -48,7 +48,7 @@
 - **نظام ترقيم الإصدارات المعتمد (`Versioning`):**
   - الصيغة: `MAJOR.MINOR.PATCH` حيث يبدأ من `1.0.0` حتى `1.0.99` ثم ينتقل إلى `1.1.0` حتى `1.1.99` ثم `1.2.0` وهكذا (`PATCH` من `0` إلى `99` فقط).
   - معادلة `versionCode` لضمان التزايد الصارم في أندرويد: `versionCode = major * 10000 + minor * 100 + patch` (مثال: `1.0.0` ⇐ `10000`، `1.0.99` ⇐ `10099`، `1.1.0` ⇐ `10100`، `1.2.0` ⇐ `10200`).
-- إضافة صلاحية `REQUEST_INSTALL_PACKAGES`، ودعم `FileProvider` + `PackageInstaller` لتثبيت التحديث بموافقة المستخدم مع الحفاظ على التوقيع الموحّد (`Release Keystore`) وبيانات `Room`.
+- إضافة صلاحية `REQUEST_INSTALL_PACKAGES`، ودعم `FileProvider` + `Intent.ACTION_VIEW` لفتح مثبّت النظام لتثبيت التحديث بموافقة المستخدم مع الحفاظ على التوقيع الموحّد (`Release Keystore`) وبيانات `Room` والتحقق من `SHA-256`.
 - إضافة زر **"التحقق من التحديثات"** في شاشة الإعدادات مع عرض رقم الإصدار الحالي، وملاحظات الإصدار، وشريط تقدم التنزيل.
 - **معيار القبول:** اختبار تثبيت نسخة أقدم (`1.0.0` / `versionCode = 10000`) ثم تحديثها لنسخة أحدث (`1.0.1` / `versionCode = 10001`) عبر الـ `In-App Updater` مع بقاء قواعد جدار الحماية والباقات وسجلات الاستهلاك سليمة.
 
@@ -60,6 +60,8 @@
 |---|---|---|
 | **حسابات الباقة والدورات** | Unit Test | اختبار شهور 28/29/30/31، التوقع اليومي، وعدم تكرار التنبيه |
 | **Token Bucket** | Unit Test | محاكاة تدفق بايتات والتحقق من عدم تجاوز `rateBytesPerSec` |
+| **رفع السرعة وإلغاء التقييد (v1.0.10)** | Unit Test | رفع الحد يصفّر مؤقت الاستيقاظ ويجدّد `availableTokens` فوراً، و`setEnabled(false)` يصفّر المؤقتات ويجدّد الدلوين |
+| **تهدئة إشعارات التطبيقات المحظورة (v1.0.10)** | Unit Test | تنبيه واحد لكل `(packageName, networkType)` خلال 10 دقائق، وكتم 30 دقيقة بعد «رفض»، ومسح التهدئة بعد «سماح» |
 | **مراقبة الاستهلاك** | Real Device (`adb`) | مقارنة أرقام التطبيق لـ YouTube/Chrome مع `Settings -> Network -> App data usage` |
 | **استهلاك الخلفية** | Real Device (`adb`) | تشغيل تحميل في الخلفية والتحقق من ظهوره في عمود `خلفية` |
 | **جدار الحماية (Wi-Fi / Mobile)** | Real Device (`adb`) | حظر متصفح على Wi-Fi والتأكد من فشل فتح الصفحات، ثم السماح على Mobile والتأكد من عمله |
@@ -68,3 +70,28 @@
 | **البدء عند الإقلاع** | Real Device (`adb`) | تنفيذ `adb reboot` (وليس `am broadcast BOOT_COMPLETED` المحمي بدون روت) والتأكد من عودة الخدمة |
 | **الخصوصية وحذف السجلات** | Instrumented Test | التحقق من إفراغ `usage_snapshots` و`app_last_seen` وعدم وجود أي طلبات شبكة من التطبيق نفسه (باستثناء طلب قراءة التحديث اليدوي في `M6` عند طلبه) |
 | **التحديث الداخلي (`M6`)** | Real Device (`adb`) | تثبيت نسخة برقم إصدار قديم، جلب التحديث من GitHub Releases، وتحديث الـ APK مع بقاء بيانات `Room` سليمة |
+
+---
+
+## 3) جاهزية الإصدار والتدقيق العميق (v1.0.8)
+- **R8/ProGuard:** `app/proguard-rules.pro` يضم قواعد إبقاء صريحة لـ `Room` (Entities/DAOs/Database)، و`WorkManager` Workers، و`BroadcastReceiver`‏s، و`NetpilotVpnService`، و`FileProvider`، ونماذج/كلاسات المحدّث و`BuildConfig`، لضمان عمل التطبيق عند تفعيل التصغير والتعتيم في Release (يبقى التصغير معطلاً افتراضياً حتى لا يُبنى Release بدون مراجعة المالك).
+- **استقرار المستقبلات:** `BootReceiver` و`PackageAddedReceiver` يضمنان `pendingResult.finish()` داخل `finally` مهما حدث، مع إعادة رمي `CancellationException` والتقاط `Exception` فقط، وإلغاء نطاق `BootReceiver` بعد الانتهاء لمنع تسريب المهام.
+- **تحديث الحالة عند العودة من إعدادات النظام:** جميع الشاشات تراقب `ON_RESUME` وتحدّث إذن الاستخدام وحالة التثبيت واستثناء البطارية وحالة الحماية فوراً، مع إلغاء أي تحميل سابق في الرئيسية قبل بدء تحميل جديد.
+- **اختبارات وحدة جديدة:** تغطية ترتيب/تكرار التنبيهات عند حذف الباقة أثناء الإيقاف، وقواعد ProGuard، وحزم DNS/IPv6 المشوّهة/المقطوعة، وسلامة نصوص الموارد المستخدمة.
+
+---
+
+## جولة الإصلاح والاستقرار الشاملة — `v1.0.15` (`versionCode = 10015`)
+- **النواة وخدمات النظام:**
+  - إغلاق `oldPfd` قبل انتظار `readerThread` في `NetpilotVpnService.rebuildTunnelBlocking` و`TunForwarder.stop` لإزالة تأخير الـ `200ms` عند إعادة البناء.
+  - تمييز `PERMISSION_DENIED` عن الأخطاء العابرة عبر `VpnService.prepare(this) != null`، ونقل أخذ عينات السرعة للإشعار إلى `Dispatchers.IO/Default`، وضبط `NetpilotVpnService` بـ `exported="true"` مع `BIND_VPN_SERVICE` لدعم Always-On VPN.
+  - تصريف طابور `outbound` في `TunForwarder`، إرسال نافذة غير مقسّمة في `SYN-ACK`، إضافة backoff لإعادة الإرسال، وعدم إرسال تنبيه «تطبيق محظور يحاول الاتصال» عند فصل جلسة قائمة بسبب حظر الخلفية.
+  - تتبّع ترويسات IPv6 الإضافية والتقاط التجزئة (`44`) في `IpPacket.Ipv6.parse`، وتأمين نطاقات معرّفات الإشعارات في `NotificationHelper` بقناع متباعد، والتحقق عبر `PackageManager` قبل حذف قاعدة الحزمة في `PackageAddedReceiver`، وحماية `NetpilotWidgetProvider` من الاستثناءات مع إعادة رمي `CancellationException`.
+- **البيانات والمزامنة:**
+  - تقييد `deleteBucket` و`deleteHistoricalIdentifierDuplicates` بـ `networkIdentifier` لحماية بيانات Dual-SIM، وتحميل `lastSeenDao` مرة واحدة قبل حلقة `detectAnomalies`.
+  - إدراج التطبيقات المستنسخة في `AppCatalogProvider.installedApps()` واستدعاء `ensureLoaded()` في `loadIcon()` دون تخزين `null` في الكاش، ودعم `isCrossUserUid` لأي رقم مستخدم.
+  - تسجيل `failedNetworks` عند فشل `readSummary`، وإعطاء أولوية `WIFI` على `MOBILE` في `NetworkStateProvider`، وحفظ حالة حارس الواي فاي في `SettingsDataStore`، وتصفير `trackedDeltaBytes` فوراً عند `clearAllUsageLogs`، وحماية `AppUpdateManager.downloadUpdate` بـ `Mutex`.
+- **المنطق والواجهات:**
+  - إصلاح الحالات الحدية في `PackageAttribution.sumBytes` و`PackageCalculator` و`AnomalyDetector` و`BucketWindowEstimator` مع اختبارات وحدة شاملة.
+  - إضافة `TemporaryInstallerBypass` للاستثناء المؤقت في الذاكرة فقط لحزم مثبّت الحزم وفاحص الأمان أثناء تثبيت تحديث التطبيق (`M6`) دون المساس بقواعد `firewall_rules` المحفوظة، مع استثناءات `DisallowedPackagesSelector` و`FirewallUidPolicy` و`FirewallEvaluator` وانتظار إعادة بناء نفق الـ VPN قبل فتح المثبّت ثم استعادة المنع التلقائي عند العودة أو التحديث أو إيقاف الـ VPN أو بعد 3 دقائق، وتغطية ذلك باختبارات وحدة.
+  - إصلاح سباق المهام الملغاة ومسح `drainers` وتعديل `iconCache` على الخيط الرئيسي، وإعادة رمي `CancellationException` في `maybeAutoStartVpn`، وتطبيق `DisplayUnit` وأسماء الشبكات المقروءة في الباقات والسرعة، وإصلاح تباين بطاقة السرعة ولمس الودجت، والإبقاء على زر إعادة المحاولة ومؤشر التحميل الصفّي في الإعدادات.

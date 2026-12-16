@@ -20,4 +20,7 @@ interface TrafficSyncCursorDao {
 
     @Query("DELETE FROM traffic_sync_cursors")
     suspend fun deleteAll()
+
+    @Query("SELECT COUNT(*) FROM traffic_sync_cursors")
+    suspend fun countAll(): Int
 }

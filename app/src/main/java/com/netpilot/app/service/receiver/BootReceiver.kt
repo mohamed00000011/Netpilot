@@ -5,12 +5,16 @@ import android.content.Context
 import android.content.Intent
 import android.net.VpnService
 import com.netpilot.app.NetpilotApp
+import com.netpilot.app.domain.engine.FirewallPolicy
+import com.netpilot.app.domain.model.FirewallMode
+import com.netpilot.app.domain.model.FirewallRule
 import com.netpilot.app.service.vpn.NetpilotVpnService
 import com.netpilot.app.service.worker.TrafficSyncWorker
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
@@ -21,13 +25,13 @@ import kotlinx.coroutines.launch
 class BootReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent) {
-        // Before the first unlock the credential-encrypted DataStore is unavailable;
-        // BOOT_COMPLETED will be delivered after unlock and run the real restore.
-        if (intent.action == Intent.ACTION_LOCKED_BOOT_COMPLETED) return
+        val action = intent.action ?: return
+        if (action !in ALLOWED_ACTIONS) return
 
         val pendingResult = goAsync()
         val appContext = context.applicationContext
-        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        scope.launch {
             try {
                 TrafficSyncWorker.schedule(appContext)
 
@@ -37,6 +41,10 @@ class BootReceiver : BroadcastReceiver() {
                 val autoStart = settings.autoStartOnBoot.first()
                 val wasActive = settings.vpnWasActive.first()
                 val speedEnabled = settings.speedLimitEnabled.first()
+                val firewallMode = settings.firewallMode.first()
+                val firewallRules = container.firewallRepository.getRules()
+                val firewallConfigured = hasActiveFirewallBlocking(firewallMode, firewallRules)
+                val protectionConfigured = speedEnabled || firewallConfigured
                 val permissionGranted = try {
                     VpnService.prepare(appContext) == null
                 } catch (_: RuntimeException) {
@@ -47,7 +55,7 @@ class BootReceiver : BroadcastReceiver() {
                     BootStartupInput(
                         autoStartOnBoot = autoStart,
                         vpnWasActive = wasActive,
-                        protectionConfigured = speedEnabled,
+                        protectionConfigured = protectionConfigured,
                         vpnPermissionGranted = permissionGranted,
                     ),
                 )
@@ -67,7 +75,23 @@ class BootReceiver : BroadcastReceiver() {
                 // Boot handling must never crash the process.
             } finally {
                 pendingResult.finish()
+                scope.cancel()
             }
+        }
+    }
+
+    private fun hasActiveFirewallBlocking(
+        mode: FirewallMode,
+        rules: List<FirewallRule>,
+    ): Boolean {
+        if (mode == FirewallMode.WHITELIST) return true
+        return rules.any { rule ->
+            if (rule.packageName in FirewallPolicy.DEFAULT_EXEMPT_PACKAGES ||
+                rule.uid in FirewallPolicy.DEFAULT_EXEMPT_UIDS
+            ) {
+                return@any false
+            }
+            !rule.allowWifi || !rule.allowMobile || rule.blockBackground
         }
     }
 
@@ -81,5 +105,13 @@ class BootReceiver : BroadcastReceiver() {
         } catch (_: RuntimeException) {
             false
         }
+    }
+
+    private companion object {
+        val ALLOWED_ACTIONS = setOf(
+            Intent.ACTION_BOOT_COMPLETED,
+            "android.intent.action.QUICKBOOT_POWERON",
+            Intent.ACTION_MY_PACKAGE_REPLACED,
+        )
     }
 }

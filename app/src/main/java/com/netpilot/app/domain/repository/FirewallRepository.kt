@@ -10,5 +10,6 @@ interface FirewallRepository {
     suspend fun getRules(): List<FirewallRule>
     suspend fun getRule(packageName: String): FirewallRule?
     suspend fun upsertRule(rule: FirewallRule)
+    suspend fun upsertRules(rules: List<FirewallRule>)
     suspend fun deleteRule(packageName: String)
 }

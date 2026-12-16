@@ -7,8 +7,12 @@ import androidx.lifecycle.viewModelScope
 import com.netpilot.app.AppContainer
 import com.netpilot.app.data.repository.toDomain
 import com.netpilot.app.data.system.PermissionHelper
+import com.netpilot.app.domain.engine.BackgroundDrainerAnalyzer
+import com.netpilot.app.domain.engine.BackgroundDrainerInput
 import com.netpilot.app.domain.engine.PackageAttribution
+import com.netpilot.app.domain.model.AppCategory
 import com.netpilot.app.domain.model.DisplayUnit
+import com.netpilot.app.domain.model.FirewallRule
 import com.netpilot.app.domain.model.NetworkType
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -17,6 +21,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -36,11 +41,32 @@ enum class MonitorRange {
     CURRENT_CYCLE,
 }
 
+enum class MonitorSortMode {
+    TOTAL_USAGE,
+    BACKGROUND_DRAINERS,
+}
+
+data class MonitorDrainerRow(
+    val packageName: String,
+    val uid: Int,
+    val label: String,
+    val isSystemApp: Boolean,
+    val isDeleted: Boolean,
+    val isCloned: Boolean = false,
+    val icon: ImageBitmap?,
+    val backgroundBytes: Long,
+    val totalBytes: Long,
+    val backgroundPercent: Double,
+    val blockableInFirewall: Boolean,
+    val isBlockedInBackground: Boolean,
+)
+
 data class MonitorAppRow(
     val key: String,
     val label: String,
     val isSystemApp: Boolean,
     val isDeleted: Boolean,
+    val isCloned: Boolean = false,
     val icon: ImageBitmap?,
     val rxBytes: Long,
     val txBytes: Long,
@@ -59,14 +85,19 @@ data class MonitorUiState(
     val isLoading: Boolean = false,
     val networkFilter: MonitorNetworkFilter = MonitorNetworkFilter.ALL,
     val range: MonitorRange = MonitorRange.DAY,
+    val sortMode: MonitorSortMode = MonitorSortMode.TOTAL_USAGE,
+    val selectedCategory: AppCategory? = null,
     val displayUnit: DisplayUnit = DisplayUnit.AUTO,
+    val loadError: Boolean = false,
     val query: String = "",
+    val nowMs: Long = System.currentTimeMillis(),
     val speedRxBytesPerSec: Long = 0L,
     val speedTxBytesPerSec: Long = 0L,
     val totalRxBytes: Long = 0L,
     val totalTxBytes: Long = 0L,
     val totalBytes: Long = 0L,
     val items: List<MonitorAppRow> = emptyList(),
+    val drainers: List<MonitorDrainerRow> = emptyList(),
 )
 
 class MonitorViewModel(private val container: AppContainer) : ViewModel() {
@@ -79,8 +110,12 @@ class MonitorViewModel(private val container: AppContainer) : ViewModel() {
     val uiState: StateFlow<MonitorUiState> = _uiState.asStateFlow()
 
     private var rawInputs: List<MonitorEntryInput> = emptyList()
+    private var firewallRulesByPackage: Map<String, FirewallRule> = emptyMap()
     private val iconCache = HashMap<String, ImageBitmap?>()
     private var speedJob: Job? = null
+    private var loadJob: Job? = null
+    private var rebuildJob: Job? = null
+    private var loadGeneration = 0L
 
     init {
         viewModelScope.launch {
@@ -88,15 +123,41 @@ class MonitorViewModel(private val container: AppContainer) : ViewModel() {
                 _uiState.update { it.copy(displayUnit = unit) }
             }
         }
-        viewModelScope.launch { loadUsage() }
+        viewModelScope.launch {
+            container.firewallRepository.observeRules().collect { rules ->
+                firewallRulesByPackage = rules.associateBy { it.packageName }
+                if (rawInputs.isNotEmpty()) {
+                    rebuild(_uiState.value.nowMs)
+                }
+            }
+        }
+        viewModelScope.launch {
+            container.networkStateProvider.observeNetworkChanges().drop(1).collect {
+                if (_uiState.value.hasUsageAccess) {
+                    launchLoad { loadUsage() }
+                }
+            }
+        }
+        launchLoad { loadUsage() }
     }
 
     fun onScreenResumed() {
         val granted = PermissionHelper.hasUsageAccess(context)
         _uiState.update { it.copy(hasUsageAccess = granted) }
         if (granted) {
-            viewModelScope.launch {
-                syncThenLoad()
+            launchLoad { syncThenLoad() }
+        } else {
+            loadJob?.cancel()
+            rawInputs = emptyList()
+            _uiState.update {
+                it.copy(
+                    isLoading = false,
+                    totalRxBytes = 0L,
+                    totalTxBytes = 0L,
+                    totalBytes = 0L,
+                    items = emptyList(),
+                    drainers = emptyList(),
+                )
             }
         }
     }
@@ -104,13 +165,17 @@ class MonitorViewModel(private val container: AppContainer) : ViewModel() {
     fun setNetworkFilter(filter: MonitorNetworkFilter) {
         if (_uiState.value.networkFilter == filter) return
         _uiState.update { it.copy(networkFilter = filter) }
-        viewModelScope.launch { loadUsage() }
+        if (_uiState.value.hasUsageAccess) {
+            launchLoad { loadUsage() }
+        }
     }
 
     fun setRange(range: MonitorRange) {
         if (_uiState.value.range == range) return
         _uiState.update { it.copy(range = range) }
-        viewModelScope.launch { loadUsage() }
+        if (_uiState.value.hasUsageAccess) {
+            launchLoad { loadUsage() }
+        }
     }
 
     fun setQuery(query: String) {
@@ -119,9 +184,40 @@ class MonitorViewModel(private val container: AppContainer) : ViewModel() {
         rebuild()
     }
 
-    fun setDisplayUnit(unit: DisplayUnit) {
-        _uiState.update { it.copy(displayUnit = unit) }
-        viewModelScope.launch { container.settingsRepository.setDisplayUnit(unit) }
+    fun setSortMode(mode: MonitorSortMode) {
+        if (_uiState.value.sortMode == mode) return
+        _uiState.update { it.copy(sortMode = mode) }
+    }
+
+    fun setCategory(category: AppCategory?) {
+        if (_uiState.value.selectedCategory == category) return
+        _uiState.update { it.copy(selectedCategory = category) }
+        rebuild()
+    }
+
+    fun toggleBackgroundBlock(packageName: String, uid: Int, isSystemApp: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val existing = container.firewallRepository.getRule(packageName)
+            val updated = existing?.copy(
+                blockBackground = !existing.blockBackground,
+                updatedAt = System.currentTimeMillis(),
+            ) ?: FirewallRule(
+                packageName = packageName,
+                uid = uid,
+                allowWifi = true,
+                allowMobile = true,
+                blockBackground = true,
+                whitelistAllowed = false,
+                isSystemApp = isSystemApp,
+                updatedAt = System.currentTimeMillis(),
+            )
+            container.firewallRepository.upsertRule(updated)
+        }
+    }
+
+    private fun launchLoad(block: suspend () -> Unit) {
+        loadJob?.cancel()
+        loadJob = viewModelScope.launch { block() }
     }
 
     fun onLiveSpeedActive(active: Boolean) {
@@ -147,6 +243,8 @@ class MonitorViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     private suspend fun syncThenLoad() {
+        val myGen = ++loadGeneration
+        _uiState.update { it.copy(isLoading = true, loadError = false) }
         try {
             container.trafficSyncManager.sync()
         } catch (e: CancellationException) {
@@ -154,11 +252,12 @@ class MonitorViewModel(private val container: AppContainer) : ViewModel() {
         } catch (_: Exception) {
             // Keep whatever local history exists; the next sync retries.
         }
-        loadUsage()
+        loadUsage(existingGen = myGen)
     }
 
-    private suspend fun loadUsage() {
-        _uiState.update { it.copy(isLoading = true) }
+    private suspend fun loadUsage(existingGen: Long? = null) {
+        val myGen = existingGen ?: ++loadGeneration
+        _uiState.update { it.copy(isLoading = true, loadError = false) }
         try {
             val now = System.currentTimeMillis()
             val state = _uiState.value
@@ -169,16 +268,13 @@ class MonitorViewModel(private val container: AppContainer) : ViewModel() {
                 MonitorNetworkFilter.MOBILE -> NetworkType.MOBILE
             }
             val summaries = container.usageRepository.queryUsage(startMs, now + 1L, networkType)
-            val anomalies = container.database.anomalyEventDao().getAll()
-                .filter { it.detectedAt >= startMs }
-                .map { it.packageName }
-                .toSet()
+            val anomalies = container.database.anomalyEventDao().getPackageNamesSince(startMs).toSet()
             val lastSeen = container.database.appLastSeenDao().getAll()
                 .associate { it.packageName to it.lastConnectedAt }
             val catalog = container.appCatalogProvider
-            catalog.ensureLoaded()
 
             val inputs = withContext(Dispatchers.Default) {
+                catalog.ensureLoaded()
                 summaries.map { summary ->
                     val identity = catalog.identityFor(summary.packageName, summary.uid)
                     MonitorEntryInput(
@@ -192,53 +288,127 @@ class MonitorViewModel(private val container: AppContainer) : ViewModel() {
                         backgroundBytes = summary.backgroundBytes,
                         lastConnectedAt = lastSeen[summary.packageName],
                         hasAnomaly = summary.packageName in anomalies,
+                        uid = summary.uid,
+                        isCloned = identity.isCloned,
+                        category = identity.category,
                     )
                 }
             }
             rawInputs = inputs
 
-            withContext(Dispatchers.IO) {
-                for (input in inputs) {
-                    if (input.isDeleted) continue
-                    if (iconCache.containsKey(input.key)) continue
-                    iconCache[input.key] = catalog.loadIcon(input.key)
+            val missingKeys = inputs
+                .asSequence()
+                .filter { !it.isDeleted && !iconCache.containsKey(it.key) }
+                .map { it.key }
+                .distinct()
+                .toList()
+            val loadedIcons = withContext(Dispatchers.IO) {
+                missingKeys.mapNotNull { key ->
+                    catalog.loadIcon(key)?.let { key to it }
                 }
             }
-            rebuild()
+            for ((key, bitmap) in loadedIcons) {
+                iconCache[key] = bitmap
+            }
+            rebuildAsync(now)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // Keep the last shown rows if a read fails instead of crashing the screen.
+            if (myGen == loadGeneration) {
+                _uiState.update { it.copy(loadError = true) }
+            }
         } finally {
-            _uiState.update { it.copy(isLoading = false) }
+            if (myGen == loadGeneration) {
+                _uiState.update { it.copy(isLoading = false) }
+            }
         }
     }
 
-    private fun rebuild() {
+    private fun rebuild(nowMs: Long = System.currentTimeMillis()) {
+        rebuildJob?.cancel()
+        rebuildJob = viewModelScope.launch {
+            rebuildAsync(nowMs)
+        }
+    }
+
+    private suspend fun rebuildAsync(nowMs: Long) {
         val state = _uiState.value
-        val result = MonitorListBuilder.build(rawInputs, state.query)
-        val rows = result.items.map { item ->
-            val input = item.input
-            MonitorAppRow(
-                key = input.key,
-                label = input.label,
-                isSystemApp = input.isSystemApp,
-                isDeleted = input.isDeleted,
-                icon = iconCache[input.key],
-                rxBytes = input.rxBytes,
-                txBytes = input.txBytes,
-                foregroundBytes = input.foregroundBytes,
-                backgroundBytes = input.backgroundBytes,
-                progress = item.progress,
-                lastConnectedAt = input.lastConnectedAt,
-                hasAnomaly = input.hasAnomaly,
-            )
+        val snapshotInputs = rawInputs
+        val snapshotRules = firewallRulesByPackage
+        val snapshotIcons = HashMap(iconCache)
+        val computed = withContext(Dispatchers.Default) {
+            val categoryFiltered = state.selectedCategory?.let { cat ->
+                snapshotInputs.filter { it.category == cat }
+            } ?: snapshotInputs
+            val result = MonitorListBuilder.build(categoryFiltered, state.query)
+            val rows = result.items.map { item ->
+                val input = item.input
+                MonitorAppRow(
+                    key = input.key,
+                    label = input.label,
+                    isSystemApp = input.isSystemApp,
+                    isDeleted = input.isDeleted,
+                    isCloned = input.isCloned,
+                    icon = snapshotIcons[input.key],
+                    rxBytes = input.rxBytes,
+                    txBytes = input.txBytes,
+                    foregroundBytes = input.foregroundBytes,
+                    backgroundBytes = input.backgroundBytes,
+                    progress = item.progress,
+                    lastConnectedAt = input.lastConnectedAt,
+                    hasAnomaly = input.hasAnomaly,
+                )
+            }
+            val needle = state.query.trim()
+            val drainerInputs = categoryFiltered
+                .filter { needle.isEmpty() || it.label.contains(needle, ignoreCase = true) }
+                .map { input ->
+                    BackgroundDrainerInput(
+                        packageName = input.key,
+                        uid = input.uid,
+                        label = input.label,
+                        isSystemApp = input.isSystemApp,
+                        isDeleted = input.isDeleted,
+                        rxBytes = input.rxBytes,
+                        txBytes = input.txBytes,
+                        foregroundBytes = input.foregroundBytes,
+                        backgroundBytes = input.backgroundBytes,
+                    )
+                }
+            val clonedByKey = categoryFiltered.associateBy { it.key }
+            val drainers = BackgroundDrainerAnalyzer.analyze(drainerInputs).map { item ->
+                val cloned = clonedByKey[item.packageName]?.isCloned == true
+                MonitorDrainerRow(
+                    packageName = item.packageName,
+                    uid = item.uid,
+                    label = item.label,
+                    isSystemApp = item.isSystemApp,
+                    isDeleted = item.isDeleted,
+                    isCloned = cloned,
+                    icon = snapshotIcons[item.packageName],
+                    backgroundBytes = item.backgroundBytes,
+                    totalBytes = item.totalBytes,
+                    backgroundPercent = item.backgroundPercent,
+                    blockableInFirewall = item.blockableInFirewall && !cloned,
+                    isBlockedInBackground = snapshotRules[item.packageName]?.blockBackground == true,
+                )
+            }
+            Quad(rows, drainers, result.totalRxBytes, result.totalTxBytes to result.totalBytes)
         }
         _uiState.update {
             it.copy(
-                items = rows,
-                totalRxBytes = result.totalRxBytes,
-                totalTxBytes = result.totalTxBytes,
-                totalBytes = result.totalBytes,
+                items = computed.first,
+                drainers = computed.second,
+                nowMs = nowMs,
+                totalRxBytes = computed.third,
+                totalTxBytes = computed.fourth.first,
+                totalBytes = computed.fourth.second,
             )
         }
     }
+
+    private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 
     private suspend fun computeStartMs(range: MonitorRange, nowMs: Long): Long {
         val day = 24L * 60 * 60 * 1000

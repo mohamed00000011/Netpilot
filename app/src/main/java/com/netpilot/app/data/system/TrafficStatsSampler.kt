@@ -1,10 +1,17 @@
 package com.netpilot.app.data.system
 
 import android.net.TrafficStats
+import com.netpilot.app.domain.engine.LiveSpeedCalculator
+import com.netpilot.app.service.vpn.EngineTrafficCounters
+import com.netpilot.app.service.vpn.VpnStateHolder
 
 /**
- * Samples real device-wide live speed (Rx/Tx bytes per second) using TrafficStats.
- * The first call returns zero because it has no previous reference point.
+ * Samples real device-wide live speed (Rx/Tx bytes per second).
+ *
+ * While the VPN runs with speed shaping enabled, all app traffic passes `tun0`, and
+ * `TrafficStats` would count both `tun0` and the physical interface. In that mode the
+ * counts come from [EngineTrafficCounters]. Otherwise `TrafficStats` is used.
+ * The first call after a source change returns zero because it has no reference point.
  */
 class TrafficStatsSampler(
     private val nowMs: () -> Long = System::currentTimeMillis,
@@ -17,31 +24,49 @@ class TrafficStatsSampler(
     private var lastRx: Long = -1L
     private var lastTx: Long = -1L
     private var lastSampleAtMs: Long = 0L
+    private var usingEngineCounters: Boolean = false
 
     @Synchronized
     fun sample(): SpeedSample {
-        val rx = TrafficStats.getTotalRxBytes()
-        val tx = TrafficStats.getTotalTxBytes()
-        val now = nowMs()
+        val engineMode = LiveSpeedCalculator.useEngineCounters(
+            vpnRunning = VpnStateHolder.state.value.running,
+            speedCounting = EngineTrafficCounters.counting,
+        )
+        if (engineMode != usingEngineCounters) {
+            // Switching source: old counter values are not comparable with new ones.
+            usingEngineCounters = engineMode
+            lastRx = -1L
+            lastTx = -1L
+            lastSampleAtMs = 0L
+        }
+
+        val rx: Long
+        val tx: Long
+        if (engineMode) {
+            val snapshot = EngineTrafficCounters.snapshot()
+            rx = snapshot.first
+            tx = snapshot.second
+        } else {
+            rx = TrafficStats.getTotalRxBytes()
+            tx = TrafficStats.getTotalTxBytes()
+        }
         if (rx < 0L || tx < 0L) return SpeedSample(0L, 0L)
 
-        val previousRx = lastRx
-        val previousTx = lastTx
-        val previousAt = lastSampleAtMs
+        val now = nowMs()
+        val result = LiveSpeedCalculator.between(
+            previousRx = lastRx,
+            previousTx = lastTx,
+            previousAtMs = lastSampleAtMs,
+            rx = rx,
+            tx = tx,
+            nowMs = now,
+        )
         lastRx = rx
         lastTx = tx
         lastSampleAtMs = now
-
-        if (previousRx < 0L || previousTx < 0L) return SpeedSample(0L, 0L)
-        val elapsedMs = now - previousAt
-        if (elapsedMs <= 0L) return SpeedSample(0L, 0L)
-
-        val deltaRx = (rx - previousRx).coerceAtLeast(0L)
-        val deltaTx = (tx - previousTx).coerceAtLeast(0L)
-        val seconds = elapsedMs / 1000.0
         return SpeedSample(
-            rxBytesPerSec = (deltaRx / seconds).toLong(),
-            txBytesPerSec = (deltaTx / seconds).toLong(),
+            rxBytesPerSec = result.rxBytesPerSec,
+            txBytesPerSec = result.txBytesPerSec,
         )
     }
 

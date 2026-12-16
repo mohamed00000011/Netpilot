@@ -53,6 +53,16 @@ class FirewallRepositoryImpl(
         dao.upsert(stamped.toEntity())
     }
 
+    override suspend fun upsertRules(rules: List<FirewallRule>) {
+        if (rules.isEmpty()) return
+        val now = System.currentTimeMillis()
+        dao.upsertAll(
+            rules.map { rule ->
+                rule.copy(updatedAt = if (rule.updatedAt > 0L) rule.updatedAt else now).toEntity()
+            },
+        )
+    }
+
     override suspend fun deleteRule(packageName: String) {
         dao.deleteByPackageName(packageName)
     }
@@ -68,6 +78,7 @@ class FirewallRepositoryImpl(
                     uid = app.uid,
                     label = app.label,
                     isSystemApp = app.isSystemApp,
+                    category = app.category,
                 )
             }
         val installedPackages = installed.mapTo(HashSet()) { it.packageName }
@@ -82,6 +93,7 @@ class FirewallRepositoryImpl(
                         uid = info.uid,
                         label = info.label,
                         isSystemApp = true,
+                        category = info.category,
                     )
                 } else {
                     FirewallAppInfo(

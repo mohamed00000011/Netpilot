@@ -103,4 +103,49 @@ class MonitorListBuilderTest {
         )
         assertEquals(listOf("Alpha", "Beta"), result.items.map { it.input.label })
     }
+
+    @Test
+    fun mergesDuplicatePackageRowsIntoSingleItem() {
+        val result = MonitorListBuilder.build(
+            listOf(
+                entry("com.app", "App", rx = 100, tx = 10, foreground = 90, background = 20),
+                entry(
+                    "com.app",
+                    "App",
+                    rx = 200,
+                    tx = 20,
+                    foreground = 180,
+                    background = 40,
+                    system = true,
+                    anomaly = true,
+                ),
+                entry("other", "Other", rx = 50, tx = 5),
+            ),
+            query = "",
+        )
+        val merged = result.items.single { it.input.key == "com.app" }.input
+        assertEquals(300L, merged.rxBytes)
+        assertEquals(30L, merged.txBytes)
+        assertEquals(270L, merged.foregroundBytes)
+        assertEquals(60L, merged.backgroundBytes)
+        assertTrue(merged.isSystemApp)
+        assertTrue(merged.hasAnomaly)
+        assertEquals(2, result.items.size)
+        assertEquals(350L, result.totalRxBytes)
+        assertEquals(35L, result.totalTxBytes)
+    }
+
+    @Test
+    fun excludesUidAllAggregateRow() {
+        val result = MonitorListBuilder.build(
+            listOf(
+                entry("uid:-1", "إجمالي الاستهلاك", rx = 9000, tx = 1000, system = true),
+                entry("uid:-5", "نقطة الاتصال (Hotspot)", rx = 400, tx = 100, system = true),
+                entry("com.android.chrome", "Chrome", rx = 600, tx = 100),
+            ),
+            query = "",
+        )
+        assertEquals(listOf("Chrome", "نقطة الاتصال (Hotspot)"), result.items.map { it.input.label })
+        assertEquals(1200L, result.totalBytes)
+    }
 }

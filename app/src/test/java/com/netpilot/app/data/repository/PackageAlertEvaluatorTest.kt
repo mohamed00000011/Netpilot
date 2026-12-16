@@ -14,10 +14,13 @@ class PackageAlertEvaluatorTest {
     private val mb = 1024L * 1024L
     private val nowMs = 1_773_576_000_000L // 2026-03-15T12:00:00Z
 
-    private class FakeAlertLogDao : PackageAlertLogDao {
+    private class FakeAlertLogDao(
+        private val failOnInsert: Boolean = false,
+    ) : PackageAlertLogDao {
         val logs = mutableListOf<PackageAlertLogEntity>()
 
         override suspend fun insert(log: PackageAlertLogEntity): Long {
+            if (failOnInsert) throw IllegalStateException("FOREIGN KEY constraint failed")
             val duplicate = logs.any {
                 it.packageId == log.packageId &&
                     it.cycleKey == log.cycleKey &&
@@ -40,6 +43,8 @@ class PackageAlertEvaluatorTest {
         override suspend fun deleteAll() {
             logs.clear()
         }
+
+        override suspend fun countAll(): Int = logs.size
     }
 
     private fun pkg(
@@ -129,6 +134,41 @@ class PackageAlertEvaluatorTest {
         val triggers = evaluator.evaluate(reset, alertsEnabled = true, nowMs = nowMs)
         assertEquals(listOf(80), triggers.map { it.thresholdPercent })
         assertEquals(2, dao.logs.size)
+    }
+
+    @Test
+    fun multiplePackagesKeepIndependentThresholdsAndCycleLogs() = runTest {
+        val dao = FakeAlertLogDao()
+        val evaluator = PackageAlertEvaluator(dao, nowProvider = { nowMs })
+        val first = pkg(id = 1L, trackedDeltaBytes = 85 * mb)
+        val second = pkg(id = 2L, trackedDeltaBytes = 15 * mb)
+
+        assertEquals(listOf(80), evaluator.evaluate(first, alertsEnabled = true, nowMs = nowMs).map { it.thresholdPercent })
+        assertTrue(evaluator.evaluate(second, alertsEnabled = true, nowMs = nowMs).isEmpty())
+        assertEquals(1, dao.logs.size)
+        assertEquals(1L, dao.logs.single().packageId)
+
+        // The second package alerts on its own once it reaches the threshold.
+        val secondFull = second.copy(trackedDeltaBytes = 100 * mb)
+        assertEquals(
+            listOf(80, 100),
+            evaluator.evaluate(secondFull, alertsEnabled = true, nowMs = nowMs).map { it.thresholdPercent },
+        )
+        // The first package is still not re-alerted.
+        assertTrue(evaluator.evaluate(first, alertsEnabled = true, nowMs = nowMs).isEmpty())
+    }
+
+    @Test
+    fun deletedPackageForeignKeyFailureDoesNotThrowOrReportTrigger() = runTest {
+        val dao = FakeAlertLogDao(failOnInsert = true)
+        val evaluator = PackageAlertEvaluator(dao, nowProvider = { nowMs })
+        val triggers = evaluator.evaluate(
+            pkg = pkg(trackedDeltaBytes = 95 * mb, thresholds = listOf(80)),
+            alertsEnabled = true,
+            nowMs = nowMs,
+        )
+        assertTrue(triggers.isEmpty())
+        assertTrue(dao.logs.isEmpty())
     }
 
     @Test

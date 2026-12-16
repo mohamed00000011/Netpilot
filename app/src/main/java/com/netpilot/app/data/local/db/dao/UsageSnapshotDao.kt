@@ -7,15 +7,6 @@ import androidx.room.Query
 import com.netpilot.app.data.local.db.entities.UsageSnapshotEntity
 import kotlinx.coroutines.flow.Flow
 
-data class AppUsageAggregate(
-    val packageName: String,
-    val uid: Int,
-    val rxBytes: Long,
-    val txBytes: Long,
-    val foregroundBytes: Long,
-    val backgroundBytes: Long,
-)
-
 @Dao
 interface UsageSnapshotDao {
 
@@ -29,21 +20,16 @@ interface UsageSnapshotDao {
     suspend fun getBetween(startMs: Long, endMs: Long): List<UsageSnapshotEntity>
 
     @Query(
-        "SELECT packageName, uid, " +
-            "SUM(rxForegroundBytes + rxBackgroundBytes) AS rxBytes, " +
-            "SUM(txForegroundBytes + txBackgroundBytes) AS txBytes, " +
-            "SUM(rxForegroundBytes + txForegroundBytes) AS foregroundBytes, " +
-            "SUM(rxBackgroundBytes + txBackgroundBytes) AS backgroundBytes " +
-            "FROM usage_snapshots " +
+        "SELECT * FROM usage_snapshots " +
             "WHERE bucketStart >= :startMs AND bucketStart < :endMs " +
             "AND (:networkType IS NULL OR networkType = :networkType) " +
-            "GROUP BY packageName, uid",
+            "ORDER BY bucketStart",
     )
-    suspend fun aggregateBetween(
+    suspend fun getBetweenFiltered(
         startMs: Long,
         endMs: Long,
         networkType: String?,
-    ): List<AppUsageAggregate>
+    ): List<UsageSnapshotEntity>
 
     @Query("SELECT * FROM usage_snapshots WHERE bucketStart >= :startMs AND bucketStart < :endMs AND networkType = :networkType ORDER BY bucketStart")
     suspend fun getBetweenByNetwork(startMs: Long, endMs: Long, networkType: String): List<UsageSnapshotEntity>
@@ -54,9 +40,29 @@ interface UsageSnapshotDao {
     @Query("SELECT * FROM usage_snapshots WHERE bucketStart >= :startMs AND bucketStart < :endMs AND packageName = :packageName ORDER BY bucketStart")
     fun observePackageBetween(packageName: String, startMs: Long, endMs: Long): Flow<List<UsageSnapshotEntity>>
 
+    @Query("DELETE FROM usage_snapshots WHERE packageName = :packageName")
+    suspend fun deleteByPackageName(packageName: String)
+
+    @Query("DELETE FROM usage_snapshots WHERE networkType = :networkType AND networkIdentifier = :networkIdentifier AND bucketStart = :bucketStart")
+    suspend fun deleteBucket(networkType: String, networkIdentifier: String, bucketStart: Long): Int
+
+    @Query("DELETE FROM usage_snapshots WHERE networkType = :networkType AND bucketStart = :bucketStart")
+    suspend fun deleteBucketByType(networkType: String, bucketStart: Long): Int
+
+    @Query(
+        "DELETE FROM usage_snapshots WHERE id NOT IN (" +
+            "SELECT MAX(id) FROM usage_snapshots " +
+            "GROUP BY uid, packageName, networkType, networkIdentifier, bucketStart" +
+            ")",
+    )
+    suspend fun deleteHistoricalIdentifierDuplicates(): Int
+
     @Query("DELETE FROM usage_snapshots WHERE bucketStart < :cutoffMs")
     suspend fun deleteOlderThan(cutoffMs: Long)
 
     @Query("DELETE FROM usage_snapshots")
     suspend fun deleteAll()
+
+    @Query("SELECT COUNT(*) FROM usage_snapshots")
+    suspend fun countAll(): Int
 }

@@ -1,7 +1,11 @@
 package com.netpilot.app.data.repository
 
+import android.os.Build
+import androidx.room.withTransaction
 import com.netpilot.app.data.local.db.NetpilotDatabase
 import com.netpilot.app.data.local.db.entities.AppLastSeenEntity
+import com.netpilot.app.domain.engine.UsageAggregator
+import com.netpilot.app.domain.engine.UsageWindowAggregator
 import com.netpilot.app.domain.model.AppUsageSummary
 import com.netpilot.app.domain.model.NetworkType
 import com.netpilot.app.domain.model.UsageSnapshotRecord
@@ -13,6 +17,7 @@ import com.netpilot.app.domain.repository.UsageRepository
  */
 class UsageRepositoryImpl(
     private val database: NetpilotDatabase,
+    private val perSimMobileBuckets: Boolean = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q,
 ) : UsageRepository {
 
     private val snapshotDao = database.usageSnapshotDao()
@@ -20,7 +25,32 @@ class UsageRepositoryImpl(
 
     override suspend fun upsertSnapshots(records: List<UsageSnapshotRecord>) {
         if (records.isEmpty()) return
-        snapshotDao.upsertAll(records.map { it.toEntity() })
+        // When querying with subscriberId = null (Wi-Fi always, Mobile on API 29+), Android returns
+        // device-wide totals for the networkType, so replace all identifiers in that bucket to
+        // prevent SSID/SIM switches from double-counting. On API 26-28 per-SIM reads ("SUB_*")
+        // stay separated by networkIdentifier.
+        val typeBuckets = LinkedHashSet<Pair<String, Long>>()
+        val identifierBuckets = LinkedHashSet<Triple<String, String, Long>>()
+        for (record in records) {
+            val typeName = record.networkType.name
+            val usePerIdentifier = record.networkType == NetworkType.MOBILE &&
+                perSimMobileBuckets &&
+                record.networkIdentifier.startsWith("SUB_")
+            if (usePerIdentifier) {
+                identifierBuckets += Triple(typeName, record.networkIdentifier, record.bucketStart)
+            } else {
+                typeBuckets += typeName to record.bucketStart
+            }
+        }
+        database.withTransaction {
+            for ((networkType, bucketStart) in typeBuckets) {
+                snapshotDao.deleteBucketByType(networkType, bucketStart)
+            }
+            for ((networkType, networkIdentifier, bucketStart) in identifierBuckets) {
+                snapshotDao.deleteBucket(networkType, networkIdentifier, bucketStart)
+            }
+            snapshotDao.upsertAll(records.map { it.toEntity() })
+        }
     }
 
     override suspend fun queryUsage(
@@ -28,14 +58,34 @@ class UsageRepositoryImpl(
         endMs: Long,
         networkType: NetworkType?,
     ): List<AppUsageSummary> {
-        return snapshotDao.aggregateBetween(startMs, endMs, networkType?.name).map { row ->
+        val bucketMs = UsageAggregator.DEFAULT_BUCKET_MS
+        // Fetch the bucket that contains startMs too, so a window that starts in the middle
+        // of a bucket (local midnight, sliding hour/day ranges) can weight that bucket.
+        val queryStart = UsageAggregator.alignBucketStart(startMs, bucketMs)
+        val rows = snapshotDao.getBetweenFiltered(queryStart, endMs, networkType?.name)
+        return UsageWindowAggregator.aggregate(
+            rows = rows.map { row ->
+                UsageWindowAggregator.Row(
+                    bucketStart = row.bucketStart,
+                    packageName = row.packageName,
+                    uid = row.uid,
+                    rxForegroundBytes = row.rxForegroundBytes,
+                    txForegroundBytes = row.txForegroundBytes,
+                    rxBackgroundBytes = row.rxBackgroundBytes,
+                    txBackgroundBytes = row.txBackgroundBytes,
+                )
+            },
+            windowStartMs = startMs,
+            windowEndMs = endMs,
+            bucketMs = bucketMs,
+        ).map { totals ->
             AppUsageSummary(
-                packageName = row.packageName,
-                uid = row.uid,
-                rxBytes = row.rxBytes,
-                txBytes = row.txBytes,
-                foregroundBytes = row.foregroundBytes,
-                backgroundBytes = row.backgroundBytes,
+                packageName = totals.packageName,
+                uid = totals.uid,
+                rxBytes = totals.rxBytes,
+                txBytes = totals.txBytes,
+                foregroundBytes = totals.foregroundBytes,
+                backgroundBytes = totals.backgroundBytes,
             )
         }
     }

@@ -14,6 +14,12 @@ interface TrafficShaper {
     /** Called before sending download bytes from the remote socket to the TUN. */
     fun consumeDownload(flowKey: String, bytes: Int): Boolean
 
+    /** Returns upload tokens reserved for bytes the destination socket did not accept. */
+    fun refundUpload(bytes: Int) {}
+
+    /** Returns download tokens reserved for bytes that were not written to the TUN. */
+    fun refundDownload(bytes: Int) {}
+
     /** Milliseconds until the next throttled direction may allow bytes (0 = no pending wake). */
     fun nextWakeupDelayMs(): Long = 0L
 

@@ -117,6 +117,15 @@ class UpdateManifestParserTest {
         assertTrue(UpdateManifestParser.parse(evil).isFailure)
     }
 
+    @Test
+    fun rejectsSignedUnicodeEscapesAndInfiniteFloats() {
+        val signedHex = """{"versionCode":10001,"versionName":"1.0.1","apkUrl":"https://github.com/o/r/releases/download/v1/a.apk","releaseNotes":"\u+041"}"""
+        assertTrue(UpdateManifestParser.parse(signedHex).isFailure)
+
+        val infFloat = """{"versionCode":10001,"versionName":"1.0.1","apkUrl":"https://github.com/o/r/releases/download/v1/a.apk","extra":1e500}"""
+        assertTrue(UpdateManifestParser.parse(infFloat).isFailure)
+    }
+
     private fun Map<String, String>.toJson(): String =
         entries.joinToString(prefix = "{", postfix = "}", separator = ",") { (k, v) -> "\"$k\":$v" }
 }

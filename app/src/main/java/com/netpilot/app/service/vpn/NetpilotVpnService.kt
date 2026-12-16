@@ -1,7 +1,10 @@
 package com.netpilot.app.service.vpn
 
 import android.app.Notification
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
@@ -11,24 +14,40 @@ import android.net.NetworkCapabilities
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.os.PowerManager
 import com.netpilot.app.AppContainer
 import com.netpilot.app.NetpilotApp
 import com.netpilot.app.R
+import com.netpilot.app.data.system.AppCatalogProvider
+import com.netpilot.app.data.system.PermissionHelper
+import com.netpilot.app.domain.engine.ByteFormatters
 import com.netpilot.app.domain.engine.FirewallPolicy
+import com.netpilot.app.domain.engine.FirewallUidPolicy
 import com.netpilot.app.domain.model.FirewallAppInfo
 import com.netpilot.app.domain.model.FirewallMode
 import com.netpilot.app.domain.model.FirewallRule
 import com.netpilot.app.domain.model.NetworkType
+import com.netpilot.app.data.system.TrafficStatsSampler
 import com.netpilot.app.service.notification.NotificationHelper
+import com.netpilot.app.service.tile.NetpilotTileService
+import com.netpilot.app.service.widget.NetpilotWidgetProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -52,22 +71,28 @@ class NetpilotVpnService : VpnService() {
     private val container: AppContainer
         get() = (application as NetpilotApp).container
 
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val snapshot = AtomicReference(FirewallSnapshot())
     private val configMutex = Mutex()
+    private val lifecycleLock = Any()
 
     private val packagesForUidCache = ConcurrentHashMap<Int, List<String>>()
 
     private var tracker: ForegroundAppTracker? = null
     private var uidResolver: ConnectionUidResolver? = null
     private var evaluator: FirewallEvaluator? = null
+    @Volatile
     private var engine: TunForwarder? = null
+    @Volatile
     private var tunPfd: ParcelFileDescriptor? = null
     private var trafficShaper: TokenBucketTrafficShaper? = null
 
     private var startJob: Job? = null
     private var initialized = false
+    @Volatile
     private var shuttingDown = false
+    @Volatile
+    private var lastStartId: Int = 0
     private var networkCallbackRegistered = false
 
     private var currentMode: FirewallMode = FirewallMode.BLACKLIST
@@ -75,6 +100,13 @@ class NetpilotVpnService : VpnService() {
     private var currentRules: List<FirewallRule> = emptyList()
     private var currentNetworkType: NetworkType = NetworkType.WIFI
     private var currentDisallowed: Set<String> = emptySet()
+    private var currentTemporaryAllowed: Set<String> = emptySet()
+    @Volatile
+    private var speedShapingBypassActive: Boolean = false
+    private var currentDnsServers: List<InetAddress> = emptyList()
+    private var currentIpv6Supported: Boolean = false
+    @Volatile
+    private var blockedAttemptAlertsEnabled: Boolean = true
 
     private val protector = object : SocketProtector {
         override fun protect(socket: Socket): Boolean =
@@ -87,13 +119,26 @@ class NetpilotVpnService : VpnService() {
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
             requestConfigRefresh()
+            serviceScope.launch(Dispatchers.IO) {
+                container.networkSpeedCoordinator.onNetworkChanged()
+            }
         }
 
         override fun onLost(network: Network) {
             requestConfigRefresh()
+            serviceScope.launch(Dispatchers.IO) {
+                container.networkSpeedCoordinator.onNetworkChanged()
+            }
         }
 
         override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+            requestConfigRefresh()
+            serviceScope.launch(Dispatchers.IO) {
+                container.networkSpeedCoordinator.onNetworkChanged()
+            }
+        }
+
+        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
             requestConfigRefresh()
         }
     }
@@ -101,10 +146,11 @@ class NetpilotVpnService : VpnService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         return when (intent?.action) {
             ACTION_STOP -> {
-                stopVpn(VpnStopReason.USER_STOPPED)
+                stopVpn(VpnStopReason.USER_STOPPED, startId)
                 START_NOT_STICKY
             }
             else -> {
+                lastStartId = startId
                 startVpn()
                 START_STICKY
             }
@@ -117,19 +163,51 @@ class NetpilotVpnService : VpnService() {
     }
 
     override fun onDestroy() {
-        if (!shuttingDown) {
-            performShutdown(VpnStopReason.USER_STOPPED)
-        }
+        // Destroyed by the system, not an explicit ACTION_STOP: keep the
+        // user's "VPN was active" flag so BootReceiver can restore it.
+        performShutdown(VpnStopReason.NONE)
         super.onDestroy()
     }
 
     private fun startVpn() {
-        if (initialized || engine != null || startJob?.isActive == true) return
-        shuttingDown = false
+        if (initialized || engine != null || startJob?.isActive == true) {
+            // Every startForegroundService() call must be followed by startForeground()
+            // within 5 s, even when the service is already running, or Android stops the
+            // service with a foreground-service timeout error.
+            val active = initialized && engine != null
+            val text = getString(
+                if (active) R.string.notification_vpn_active else R.string.notification_vpn_starting,
+            )
+            try {
+                startForegroundCompat(container.notificationHelper.buildVpnStatusNotification(text))
+            } catch (_: RuntimeException) {
+                // Ignore: the service keeps running with its current notification.
+            }
+            return
+        }
+        // performShutdown() cancels serviceScope; recreating it here lets a quick stop/start
+        // (or a new start intent before onDestroy) actually start the engine again. The
+        // recreation happens under lifecycleLock so a concurrent shutdown cannot cancel the
+        // fresh scope after it was checked.
+        synchronized(lifecycleLock) {
+            if (!serviceScope.isActive) {
+                serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+            }
+            shuttingDown = false
+        }
         val starting = container.notificationHelper.buildVpnStatusNotification(
             getString(R.string.notification_vpn_starting),
         )
-        startForegroundCompat(starting)
+        try {
+            startForegroundCompat(starting)
+        } catch (_: RuntimeException) {
+            container.notificationHelper.notifyVpnRestoreNeeded()
+            VpnStateHolder.setStopped(VpnStopReason.ERROR)
+            NetpilotWidgetProvider.requestUpdate(this)
+            NetpilotTileService.requestUpdate(this)
+            stopSelf()
+            return
+        }
         startJob = serviceScope.launch {
             startInternal()
         }
@@ -142,24 +220,32 @@ class NetpilotVpnService : VpnService() {
             val initialSpeed = settings.speedLimitEnabled.first()
             val initialDownload = settings.downloadLimitKbps.first()
             val initialUpload = settings.uploadLimitKbps.first()
+            val initialBlockedAttemptAlerts = settings.blockedAttemptAlertsEnabled.first()
             val initialRules = container.firewallRepository.getRules()
 
             currentMode = initialMode
             currentSpeedLimit = initialSpeed
             currentRules = initialRules
+            blockedAttemptAlertsEnabled = initialBlockedAttemptAlerts
 
             val netInfo = withContext(Dispatchers.Default) { detectNetworkInfo() }
             currentNetworkType = netInfo.networkType
+            currentDnsServers = netInfo.dnsServers
+            currentIpv6Supported = netInfo.ipv6Supported
             snapshot.set(
                 FirewallSnapshot(
                     mode = initialMode,
                     networkType = netInfo.networkType,
                     rulesByPackage = initialRules.associateBy { it.packageName },
                     speedLimitEnabled = initialSpeed,
+                    temporaryAllowedPackages = currentTemporaryAllowed,
                 ),
             )
 
-            val fore = ForegroundAppTracker(applicationContext)
+            val fore = ForegroundAppTracker(
+                context = applicationContext,
+                catalogProvider = container.appCatalogProvider,
+            )
             fore.start()
             tracker = fore
             val resolver = ConnectionUidResolver(applicationContext)
@@ -176,16 +262,26 @@ class NetpilotVpnService : VpnService() {
                 uploadKbps = initialUpload,
                 enabled = initialSpeed,
             )
+            // Fresh session: clear the live-speed counters and enable them only when shaping
+            // is on (when off, tun0 carries only blocked packets, so TrafficStats is used).
+            EngineTrafficCounters.reset()
+            EngineTrafficCounters.counting = initialSpeed
 
             val disallowed = computeDisallowed(
                 rules = initialRules,
                 mode = initialMode,
                 networkType = netInfo.networkType,
                 speedLimitEnabled = initialSpeed,
+                temporaryAllowedPackages = currentTemporaryAllowed,
             )
             val pfd = establishTunnel(disallowed, netInfo)
             if (pfd == null) {
-                stopVpn(VpnStopReason.PERMISSION_DENIED)
+                val reason = if (VpnService.prepare(this) != null) {
+                    VpnStopReason.PERMISSION_DENIED
+                } else {
+                    VpnStopReason.ERROR
+                }
+                stopVpn(reason)
                 return
             }
             currentDisallowed = disallowed
@@ -196,6 +292,8 @@ class NetpilotVpnService : VpnService() {
             initialized = true
 
             VpnStateHolder.setRunning()
+            NetpilotWidgetProvider.requestUpdate(this)
+            NetpilotTileService.requestUpdate(this)
             val activeNotification = container.notificationHelper.buildVpnStatusNotification(
                 getString(R.string.notification_vpn_active),
             )
@@ -203,8 +301,11 @@ class NetpilotVpnService : VpnService() {
 
             registerNetworkCallback()
             launchConfigCollectors()
+            launchInstallerBypassCollector()
 
-            container.applicationScope.launch(Dispatchers.IO) {
+            // Ordered single-thread dispatcher: a stop issued right after start must never
+            // have its (false, false) write overtaken by the earlier (true, true) write.
+            container.applicationScope.launch(container.persistenceDispatcher) {
                 try {
                     settings.setVpnWasActive(true)
                     settings.setVpnEnabledDesired(true)
@@ -231,8 +332,37 @@ class NetpilotVpnService : VpnService() {
         uidResolver = resolver,
         evaluator = eval,
         tracker = fore,
-        trafficShaper = trafficShaper ?: NoOpTrafficShaper,
-    )
+                    trafficShaper = trafficShaper ?: NoOpTrafficShaper,
+            onBlockedAttempt = ::handleBlockedAttempt,
+            isSpeedShapingExempt = { uid -> uid == FirewallUidPolicy.UID_SYSTEM && speedShapingBypassActive },
+        )
+
+    private fun handleBlockedAttempt(uid: Int, packageName: String, networkType: NetworkType) {
+        if (!blockedAttemptAlertsEnabled || shuttingDown || packageName.isBlank()) return
+        if (!PermissionHelper.hasNotificationPermission(this)) return
+        val gate = container.blockedAttemptAlertGate
+        if (!gate.tryNotify(packageName, networkType, System.currentTimeMillis())) return
+        container.applicationScope.launch(Dispatchers.IO) {
+            try {
+                container.notificationHelper.notifyBlockedAppAttempt(uid, packageName, networkType)
+            } catch (_: RuntimeException) {
+                // Notification failures must never affect the running VPN.
+            }
+        }
+    }
+
+    private fun launchInstallerBypassCollector() {
+        serviceScope.launch {
+            container.temporaryInstallerBypass.state.collect { state ->
+                currentTemporaryAllowed = state.packages
+                speedShapingBypassActive = state.packages.isNotEmpty()
+                if (initialized && !shuttingDown) {
+                    applyConfiguration()
+                }
+                container.temporaryInstallerBypass.markApplied(state.generation)
+            }
+        }
+    }
 
     private fun launchConfigCollectors() {
         serviceScope.launch {
@@ -246,9 +376,20 @@ class NetpilotVpnService : VpnService() {
             }
         }
         serviceScope.launch {
-            container.firewallRepository.observeRules().collect { rules ->
+            container.appCatalogProvider.catalogVersion.drop(1).collect {
                 packagesForUidCache.clear()
+                tracker?.invalidatePackageCache()
+                requestConfigRefresh()
+            }
+        }
+        serviceScope.launch {
+            container.firewallRepository.observeRules().collect { rules ->
                 applyConfiguration(rules = rules)
+            }
+        }
+        serviceScope.launch {
+            container.settingsRepository.blockedAttemptAlertsEnabled.collect { enabled ->
+                blockedAttemptAlertsEnabled = enabled
             }
         }
         serviceScope.launch {
@@ -258,7 +399,81 @@ class NetpilotVpnService : VpnService() {
             ) { download, upload -> download to upload }
                 .collect { (download, upload) ->
                     trafficShaper?.updateRates(download, upload)
+                    engine?.wakeUp()
                 }
+        }
+        serviceScope.launch(Dispatchers.Default) {
+            combine(
+                container.settingsRepository.showSpeedInNotification,
+                observeScreenInteractive(),
+            ) { show, screenOn -> show to screenOn }
+                .distinctUntilChanged()
+                .collectLatest { (show, screenOn) ->
+                    val helper = container.notificationHelper
+                    if (!show) {
+                        postActiveNotificationIfRunning(helper, getString(R.string.notification_vpn_active))
+                        return@collectLatest
+                    }
+                    if (!screenOn || !initialized || shuttingDown) return@collectLatest
+                    val sampler = TrafficStatsSampler()
+                    while (isActive && initialized && !shuttingDown) {
+                        delay(1_000L)
+                        val sample = sampler.sample()
+                        postActiveNotificationIfRunning(
+                            helper,
+                            getString(
+                                R.string.notification_vpn_speed,
+                                ByteFormatters.formatSpeed(sample.rxBytesPerSec),
+                                ByteFormatters.formatSpeed(sample.txBytesPerSec),
+                            ),
+                        )
+                    }
+                }
+        }
+    }
+
+    private fun postActiveNotificationIfRunning(helper: NotificationHelper, text: String) {
+        synchronized(lifecycleLock) {
+            if (initialized && !shuttingDown) {
+                helper.postVpnStatusNotification(text)
+            }
+        }
+    }
+
+    private fun observeScreenInteractive(): Flow<Boolean> = callbackFlow {
+        val pm = getSystemService(PowerManager::class.java)
+        trySend(pm?.isInteractive ?: true)
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                when (intent?.action) {
+                    Intent.ACTION_SCREEN_ON -> trySend(true)
+                    Intent.ACTION_SCREEN_OFF -> trySend(false)
+                }
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_SCREEN_OFF)
+        }
+        var registered = false
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                registerReceiver(receiver, filter)
+            }
+            registered = true
+        } catch (_: RuntimeException) {
+            // Keep initial isInteractive value.
+        }
+        awaitClose {
+            if (registered) {
+                try {
+                    unregisterReceiver(receiver)
+                } catch (_: RuntimeException) {
+                    // Ignore.
+                }
+            }
         }
     }
 
@@ -286,6 +501,10 @@ class NetpilotVpnService : VpnService() {
             currentSpeedLimit = newSpeed
             currentRules = newRules
             trafficShaper?.setEnabled(newSpeed)
+            if (!newSpeed && previousSpeed) {
+                engine?.wakeUp()
+            }
+            EngineTrafficCounters.counting = newSpeed
 
             val netInfo = withContext(Dispatchers.Default) { detectNetworkInfo() }
             currentNetworkType = netInfo.networkType
@@ -297,6 +516,7 @@ class NetpilotVpnService : VpnService() {
                     networkType = netInfo.networkType,
                     rulesByPackage = newRules.associateBy { it.packageName },
                     speedLimitEnabled = newSpeed,
+                    temporaryAllowedPackages = currentTemporaryAllowed,
                 ),
             )
 
@@ -305,17 +525,28 @@ class NetpilotVpnService : VpnService() {
                 mode = newMode,
                 networkType = netInfo.networkType,
                 speedLimitEnabled = newSpeed,
+                temporaryAllowedPackages = currentTemporaryAllowed,
             )
-            if (desiredDisallowed != currentDisallowed) {
-                rebuildTunnel(desiredDisallowed, netInfo)
-            }
 
             // When shaping is turned off and the firewall has nothing to block in
             // Blacklist mode, stop the VPN entirely to preserve battery and speed.
-            speedLimitEnabled != null &&
+            // Compute this before rebuilding so we do not rebuild a tunnel we are
+            // about to tear down.
+            val alwaysOn = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && isAlwaysOn
+            val shouldStop = !alwaysOn &&
+                speedLimitEnabled != null &&
                 previousSpeed &&
                 !newSpeed &&
                 !hasActiveFirewallBlocking(newMode, newRules, netInfo.networkType)
+
+            val dnsChanged = netInfo.dnsServers != currentDnsServers
+            val ipv6Changed = netInfo.ipv6Supported != currentIpv6Supported
+            if (!shouldStop &&
+                (desiredDisallowed != currentDisallowed || dnsChanged || ipv6Changed)
+            ) {
+                rebuildTunnel(desiredDisallowed, netInfo)
+            }
+            shouldStop
         }
         if (shouldStop) {
             stopVpn(VpnStopReason.USER_STOPPED)
@@ -347,6 +578,7 @@ class NetpilotVpnService : VpnService() {
         mode: FirewallMode,
         networkType: NetworkType,
         speedLimitEnabled: Boolean,
+        temporaryAllowedPackages: Set<String> = emptySet(),
     ): Set<String> = withContext(Dispatchers.Default) {
         val catalog = container.appCatalogProvider
         catalog.ensureLoaded()
@@ -370,25 +602,51 @@ class NetpilotVpnService : VpnService() {
             speedLimitEnabled = speedLimitEnabled,
             selfPackage = packageName,
             allPackagesByUid = allPackagesByUid,
+            temporaryAllowedPackages = temporaryAllowedPackages,
         )
     }
 
     private suspend fun rebuildTunnel(disallowed: Set<String>, netInfo: NetworkInfo) {
+        // Stop/establish block on thread joins and binder calls; never run that on the main
+        // thread (the tunnel can take up to ~1s to shut its three threads down).
+        withContext(Dispatchers.IO) {
+            rebuildTunnelBlocking(disallowed, netInfo)
+        }
+    }
+
+    private suspend fun rebuildTunnelBlocking(disallowed: Set<String>, netInfo: NetworkInfo) {
         val newPfd = establishTunnel(disallowed, netInfo)
         if (newPfd == null) {
-            stopVpn(VpnStopReason.PERMISSION_DENIED)
+            val reason = if (VpnService.prepare(this) != null) {
+                VpnStopReason.PERMISSION_DENIED
+            } else {
+                VpnStopReason.ERROR
+            }
+            stopVpn(reason)
             return
         }
-        val oldEngine = engine
-        engine = null
-        oldEngine?.stop()
-        val oldPfd = tunPfd
-        tunPfd = null
+        val oldEngine: TunForwarder?
+        val oldPfd: ParcelFileDescriptor?
+        synchronized(lifecycleLock) {
+            if (shuttingDown) {
+                try {
+                    newPfd.close()
+                } catch (_: RuntimeException) {
+                    // Ignore.
+                }
+                return
+            }
+            oldEngine = engine
+            engine = null
+            oldPfd = tunPfd
+            tunPfd = null
+        }
         try {
             oldPfd?.close()
         } catch (_: RuntimeException) {
             // Ignore close failures.
         }
+        oldEngine?.stop()
 
         val resolver = uidResolver
         val eval = evaluator
@@ -402,12 +660,24 @@ class NetpilotVpnService : VpnService() {
             stopVpn(VpnStopReason.ERROR)
             return
         }
-        tunPfd = newPfd
         val newEngine = createForwarder(newPfd, resolver, eval, fore)
-        engine = newEngine
-        newEngine.start()
+        synchronized(lifecycleLock) {
+            if (shuttingDown) {
+                try {
+                    newPfd.close()
+                } catch (_: RuntimeException) {
+                    // Ignore.
+                }
+                return
+            }
+            tunPfd = newPfd
+            engine = newEngine
+            newEngine.start()
+        }
         currentDisallowed = disallowed
         currentNetworkType = netInfo.networkType
+        currentDnsServers = netInfo.dnsServers
+        currentIpv6Supported = netInfo.ipv6Supported
     }
 
     private fun establishTunnel(
@@ -440,9 +710,11 @@ class NetpilotVpnService : VpnService() {
                 builder.addDisallowedApplication(packageName)
             } catch (_: PackageManager.NameNotFoundException) {
                 // Should never happen for our own package.
+            } catch (_: RuntimeException) {
+                // Never fail the whole tunnel because of our own package entry.
             }
             for (pkg in disallowed) {
-                if (pkg == packageName) continue
+                if (pkg == packageName || pkg.startsWith(AppCatalogProvider.CLONE_KEY_PREFIX)) continue
                 try {
                     builder.addDisallowedApplication(pkg)
                 } catch (_: PackageManager.NameNotFoundException) {
@@ -468,22 +740,37 @@ class NetpilotVpnService : VpnService() {
                 network = cm.activeNetwork
                 capabilities = network?.let { cm.getNetworkCapabilities(it) }
                 val activeUsable = capabilities?.let {
-                    it.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-                        it.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+                    !it.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+                        (it.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                            it.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR))
                 } == true
                 if (!activeUsable) {
+                    network = null
+                    capabilities = null
                     @Suppress("DEPRECATION")
                     val allNetworks = cm.allNetworks
+                    var fallbackNetwork: Network? = null
+                    var fallbackCaps: NetworkCapabilities? = null
                     for (candidate in allNetworks) {
                         val candidateCaps = cm.getNetworkCapabilities(candidate) ?: continue
+                        if (candidateCaps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
                         val usable = candidateCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
                             (candidateCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
                                 candidateCaps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR))
-                        if (usable) {
+                        if (!usable) continue
+                        if (candidateCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
                             network = candidate
                             capabilities = candidateCaps
                             break
                         }
+                        if (fallbackNetwork == null) {
+                            fallbackNetwork = candidate
+                            fallbackCaps = candidateCaps
+                        }
+                    }
+                    if (network == null) {
+                        network = fallbackNetwork
+                        capabilities = fallbackCaps
                     }
                 }
             } catch (_: RuntimeException) {
@@ -494,7 +781,9 @@ class NetpilotVpnService : VpnService() {
         val networkType = when {
             capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true -> NetworkType.WIFI
             capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true -> NetworkType.MOBILE
-            else -> NetworkType.WIFI
+            // No usable network (switching or lost): keep the last type instead of pretending
+            // the connection is Wi-Fi, which would rebuild the tunnel and mislabel mobile data.
+            else -> currentNetworkType
         }
 
         val linkProperties: LinkProperties? = try {
@@ -508,12 +797,12 @@ class NetpilotVpnService : VpnService() {
             ?.filter { !it.isAnyLocalAddress }
             ?.distinct()
             ?.takeIf { it.isNotEmpty() }
-            ?: listOf(FALLBACK_DNS)
+            ?: currentDnsServers.ifEmpty { listOf(FALLBACK_DNS) }
 
         val ipv6Supported = linkProperties?.let { lp ->
             lp.linkAddresses.any { it.address is Inet6Address } ||
                 lp.routes.any { it.destination.address is Inet6Address }
-        } ?: false
+        } ?: currentIpv6Supported
 
         return NetworkInfo(
             networkType = networkType,
@@ -524,11 +813,7 @@ class NetpilotVpnService : VpnService() {
 
     private fun resolvePackagesForUid(uid: Int): List<String> {
         packagesForUidCache[uid]?.let { return it }
-        val packages = try {
-            packageManager.getPackagesForUid(uid)?.toList().orEmpty()
-        } catch (_: RuntimeException) {
-            emptyList()
-        }
+        val packages = container.appCatalogProvider.packagesForUid(uid)
         packagesForUidCache[uid] = packages
         return packages
     }
@@ -555,54 +840,73 @@ class NetpilotVpnService : VpnService() {
         }
     }
 
-    private fun stopVpn(reason: VpnStopReason) {
-        if (shuttingDown) return
-        performShutdown(reason)
-        stopSelf()
+    private fun stopVpn(reason: VpnStopReason, startId: Int = lastStartId) {
+        if (performShutdown(reason)) {
+            if (startId > 0) {
+                stopSelfResult(startId)
+            } else {
+                stopSelf()
+            }
+        }
     }
 
-    private fun performShutdown(reason: VpnStopReason) {
-        shuttingDown = true
-        initialized = false
+    /**
+     * Idempotent shutdown: the first caller performs cleanup and returns true, any concurrent
+     * or later call returns false without touching the new session's state.
+     */
+    private fun performShutdown(reason: VpnStopReason): Boolean {
+        synchronized(lifecycleLock) {
+            if (shuttingDown) return false
+            shuttingDown = true
+            initialized = false
+            val oldEngine = engine
+            val oldPfd = tunPfd
+            engine = null
+            tunPfd = null
 
-        unregisterNetworkCallback()
-        val oldEngine = engine
-        engine = null
-        oldEngine?.stop()
-        val oldPfd = tunPfd
-        tunPfd = null
-        try {
-            oldPfd?.close()
-        } catch (_: RuntimeException) {
-            // Ignore.
-        }
-
-        tracker?.stop()
-        tracker = null
-        uidResolver = null
-        evaluator = null
-        trafficShaper = null
-
-        serviceScope.cancel()
-
-        VpnStateHolder.setStopped(reason)
-        if (reason == VpnStopReason.REVOKED_BY_OTHER_VPN) {
-            container.notificationHelper.notifyVpnStoppedRevoked()
-        }
-        container.notificationHelper.cancelVpnStatusNotification()
-        try {
-            stopForeground(STOP_FOREGROUND_REMOVE)
-        } catch (_: RuntimeException) {
-            // Ignore.
-        }
-
-        container.applicationScope.launch(Dispatchers.IO) {
+            unregisterNetworkCallback()
+            // Non-blocking: the main thread must not wait for the forwarder's thread joins.
+            oldEngine?.stop(awaitThreads = false)
             try {
-                container.settingsRepository.setVpnWasActive(false)
-                container.settingsRepository.setVpnEnabledDesired(false)
+                oldPfd?.close()
             } catch (_: RuntimeException) {
-                // Ignore persistence errors during shutdown.
+                // Ignore.
             }
+
+            tracker?.stop()
+            tracker = null
+            uidResolver = null
+            evaluator = null
+            trafficShaper = null
+            EngineTrafficCounters.counting = false
+
+            serviceScope.cancel()
+
+            container.temporaryInstallerBypass.onVpnStopped()
+            VpnStateHolder.setStopped(reason)
+            NetpilotWidgetProvider.requestUpdate(this)
+            NetpilotTileService.requestUpdate(this)
+            if (reason == VpnStopReason.REVOKED_BY_OTHER_VPN) {
+                container.notificationHelper.notifyVpnStoppedRevoked()
+            }
+            container.notificationHelper.cancelVpnStatusNotification()
+            try {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } catch (_: RuntimeException) {
+                // Ignore.
+            }
+
+            if (reason == VpnStopReason.USER_STOPPED) {
+                container.applicationScope.launch(container.persistenceDispatcher) {
+                    try {
+                        container.settingsRepository.setVpnWasActive(false)
+                        container.settingsRepository.setVpnEnabledDesired(false)
+                    } catch (_: RuntimeException) {
+                        // Ignore persistence errors during shutdown.
+                    }
+                }
+            }
+            return true
         }
     }
 

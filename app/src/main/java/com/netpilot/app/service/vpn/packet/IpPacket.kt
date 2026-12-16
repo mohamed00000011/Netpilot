@@ -52,9 +52,9 @@ data class Ipv6Packet(
     override val payloadOffset: Int,
     override val payloadLength: Int,
     override val raw: ByteArray,
+    override val isFragmented: Boolean = false,
 ) : IpPacket {
     override val version: Int = 6
-    override val isFragmented: Boolean = false
 }
 
 object Ipv4 {
@@ -158,18 +158,63 @@ object Ipv6 {
         val srcIp = data.copyOfRange(offset + SRC_OFFSET, offset + SRC_OFFSET + 16)
         val dstIp = data.copyOfRange(offset + DST_OFFSET, offset + DST_OFFSET + 16)
         val raw = if (offset == 0 && length == totalLength) data else data.copyOfRange(offset, offset + totalLength)
+
+        var nextHeader = data[offset + NEXT_HEADER_OFFSET].toInt() and 0xFF
+        var cursor = HEADER_LENGTH
+        var fragmented = false
+        var extCount = 0
+        while (extCount < MAX_EXTENSION_HEADERS) {
+            when (nextHeader) {
+                EXT_HOP_BY_HOP, EXT_ROUTING, EXT_DESTINATION, EXT_MOBILITY, EXT_HIP, EXT_SHIM6 -> {
+                    if (cursor + 2 > totalLength) return null
+                    val extNext = data[offset + cursor].toInt() and 0xFF
+                    val extLen = ((data[offset + cursor + 1].toInt() and 0xFF) + 1) * 8
+                    if (cursor + extLen > totalLength) return null
+                    nextHeader = extNext
+                    cursor += extLen
+                }
+                EXT_FRAGMENT -> {
+                    if (cursor + 8 > totalLength) return null
+                    fragmented = true
+                    nextHeader = data[offset + cursor].toInt() and 0xFF
+                    cursor += 8
+                }
+                EXT_AH -> {
+                    if (cursor + 2 > totalLength) return null
+                    val extNext = data[offset + cursor].toInt() and 0xFF
+                    val extLen = ((data[offset + cursor + 1].toInt() and 0xFF) + 2) * 4
+                    if (cursor + extLen > totalLength) return null
+                    nextHeader = extNext
+                    cursor += extLen
+                }
+                else -> break
+            }
+            extCount++
+        }
+
         return Ipv6Packet(
-            protocol = data[offset + NEXT_HEADER_OFFSET].toInt() and 0xFF,
+            protocol = nextHeader,
             srcIp = srcIp,
             dstIp = dstIp,
             ttl = data[offset + HOP_LIMIT_OFFSET].toInt() and 0xFF,
-            headerLength = HEADER_LENGTH,
+            headerLength = cursor,
             totalLength = totalLength,
-            payloadOffset = HEADER_LENGTH,
-            payloadLength = payloadLength,
+            payloadOffset = cursor,
+            payloadLength = totalLength - cursor,
             raw = raw,
+            isFragmented = fragmented,
         )
     }
+
+    private const val MAX_EXTENSION_HEADERS = 8
+    private const val EXT_HOP_BY_HOP = 0
+    private const val EXT_ROUTING = 43
+    private const val EXT_FRAGMENT = 44
+    private const val EXT_AH = 51
+    private const val EXT_DESTINATION = 60
+    private const val EXT_MOBILITY = 135
+    private const val EXT_HIP = 139
+    private const val EXT_SHIM6 = 140
 
     fun build(
         nextHeader: Int,

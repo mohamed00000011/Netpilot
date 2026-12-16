@@ -4,17 +4,23 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.netpilot.app.AppContainer
+import com.netpilot.app.data.system.PermissionHelper
 import com.netpilot.app.domain.engine.PackageCalculator
 import com.netpilot.app.domain.model.DataPackage
+import com.netpilot.app.domain.model.DisplayUnit
 import com.netpilot.app.domain.model.NetworkType
 import com.netpilot.app.domain.model.PackageForecast
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -23,10 +29,14 @@ data class PackageCardUi(
     val pkg: DataPackage,
     val forecast: PackageForecast,
     val today: LocalDate,
+    val networkDisplayName: String = "",
 )
 
 data class PackagesUiState(
     val isLoading: Boolean = true,
+    val loadError: Boolean = false,
+    val hasUsageAccess: Boolean = true,
+    val displayUnit: DisplayUnit = DisplayUnit.AUTO,
     val packages: List<PackageCardUi> = emptyList(),
 )
 
@@ -34,31 +44,66 @@ class PackagesViewModel(private val container: AppContainer) : ViewModel() {
 
     private val timeTick = MutableStateFlow(System.currentTimeMillis())
 
-    private val _uiState = MutableStateFlow(PackagesUiState())
+    private val _uiState = MutableStateFlow(
+        PackagesUiState(hasUsageAccess = PermissionHelper.hasUsageAccess(container.appContext)),
+    )
     val uiState: StateFlow<PackagesUiState> = _uiState.asStateFlow()
+    private var observeJob: Job? = null
 
     init {
-        viewModelScope.launch {
-            combine(
-                container.packageRepository.observePackages(),
-                timeTick,
-            ) { packages, now ->
-                val zone = ZoneId.systemDefault()
-                val today = Instant.ofEpochMilli(now).atZone(zone).toLocalDate()
-                packages.map { pkg ->
-                    PackageCardUi(
-                        pkg = pkg,
-                        forecast = PackageCalculator.calculate(pkg, now, zone),
-                        today = today,
-                    )
+        startObservingPackages()
+    }
+
+    private fun startObservingPackages() {
+        observeJob?.cancel()
+        _uiState.update { it.copy(isLoading = true, loadError = false) }
+        observeJob = viewModelScope.launch {
+            try {
+                combine(
+                    container.packageRepository.observePackages(),
+                    container.settingsRepository.displayUnit,
+                    timeTick,
+                ) { packages, displayUnit, now ->
+                    val zone = ZoneId.systemDefault()
+                    val today = Instant.ofEpochMilli(now).atZone(zone).toLocalDate()
+                    val cards = packages.map { pkg ->
+                        val readableId = pkg.networkIdentifier?.let { id ->
+                            container.networkStateProvider.readableIdentifier(pkg.networkType, id)
+                        }.orEmpty()
+                        PackageCardUi(
+                            pkg = pkg,
+                            forecast = PackageCalculator.calculate(pkg, now, zone),
+                            today = today,
+                            networkDisplayName = readableId,
+                        )
+                    }
+                    displayUnit to cards
+                }.flowOn(Dispatchers.IO)
+                    .collect { (displayUnit, rows) ->
+                    _uiState.update {
+                        it.copy(
+                            isLoading = false,
+                            loadError = false,
+                            displayUnit = displayUnit,
+                            packages = rows,
+                        )
+                    }
                 }
-            }.collect { rows ->
-                _uiState.update { it.copy(isLoading = false, packages = rows) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                _uiState.update { it.copy(isLoading = false, loadError = true) }
             }
         }
     }
 
+    fun retryLoad() {
+        startObservingPackages()
+    }
+
     fun onScreenResumed() {
+        val granted = PermissionHelper.hasUsageAccess(container.appContext)
+        _uiState.update { it.copy(hasUsageAccess = granted) }
         timeTick.value = System.currentTimeMillis()
         viewModelScope.launch {
             try {
@@ -78,6 +123,7 @@ class PackagesViewModel(private val container: AppContainer) : ViewModel() {
         networkType: NetworkType,
         networkIdentifier: String,
         limitBytes: Long,
+        initialUsedBytes: Long,
         cycleStartDay: Int,
         alertPercent: Int,
     ) {
@@ -100,6 +146,7 @@ class PackagesViewModel(private val container: AppContainer) : ViewModel() {
                     networkType = networkType,
                     networkIdentifier = identifier,
                     limitBytes = limitBytes,
+                    initialUsedBytes = initialUsedBytes.coerceIn(0L, limitBytes),
                     cycleStartDay = cycleStartDay,
                     alertThresholds = thresholds,
                     isActive = true,
@@ -107,6 +154,7 @@ class PackagesViewModel(private val container: AppContainer) : ViewModel() {
                 )
             }
             container.packageRepository.upsertPackage(pkg)
+            syncNow()
         }
     }
 
@@ -119,7 +167,21 @@ class PackagesViewModel(private val container: AppContainer) : ViewModel() {
                     trackedCycleKey = "",
                 ),
             )
+            syncNow()
         }
+    }
+
+    private suspend fun syncNow() {
+        try {
+            withContext(Dispatchers.IO) {
+                container.trafficSyncManager.sync()
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // Keep the saved package visible; the periodic worker retries later.
+        }
+        timeTick.value = System.currentTimeMillis()
     }
 
     fun deletePackage(id: Long) {
@@ -133,6 +195,10 @@ class PackagesViewModel(private val container: AppContainer) : ViewModel() {
         val identifier = container.networkStateProvider.currentIdentifier(type)
         return type to identifier
     }
+
+    /** Reads the current identifier for a specific network type (SSID or SUB_<id>). */
+    fun identifierForNetwork(type: NetworkType): String =
+        container.networkStateProvider.currentIdentifier(type)
 
     class Factory(private val container: AppContainer) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")

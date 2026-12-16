@@ -37,10 +37,15 @@ class TokenBucketTrafficShaper(
 
     fun setEnabled(enabled: Boolean) {
         this.enabled = enabled
-        if (!enabled) {
-            synchronized(lock) {
+        synchronized(lock) {
+            if (!enabled) {
+                // Stopping throttling must clear wake timers and refresh both buckets so a
+                // later re-enable does not start from the old slow balance (v1.0.10).
+                val now = timeProvider()
                 downloadWakeAtNs = 0L
                 uploadWakeAtNs = 0L
+                downloadBucket?.refillToFull(now)
+                uploadBucket?.refillToFull(now)
             }
         }
     }
@@ -72,10 +77,25 @@ class TokenBucketTrafficShaper(
     override fun consumeDownload(flowKey: String, bytes: Int): Boolean =
         consume(bytes, upload = false)
 
+    override fun refundUpload(bytes: Int) = refund(bytes, upload = true)
+
+    override fun refundDownload(bytes: Int) = refund(bytes, upload = false)
+
+    private fun refund(bytes: Int, upload: Boolean) {
+        if (bytes <= 0) return
+        synchronized(lock) {
+            val bucket = if (upload) uploadBucket else downloadBucket
+            bucket?.refund(bytes)
+            // Refunded tokens can be used right away, so any pending wake is no longer needed.
+            if (upload) uploadWakeAtNs = 0L else downloadWakeAtNs = 0L
+        }
+    }
+
     override fun nextWakeupDelayMs(): Long {
         if (!enabled) return 0L
         val now = timeProvider()
         return synchronized(lock) {
+            clearExpiredWakeupsLocked(now)
             var earliest = Long.MAX_VALUE
             for (wake in longArrayOf(downloadWakeAtNs, uploadWakeAtNs)) {
                 if (wake <= 0L) continue
@@ -89,12 +109,25 @@ class TokenBucketTrafficShaper(
 
     override fun isUploadThrottled(): Boolean {
         if (!enabled) return false
-        return synchronized(lock) { uploadWakeAtNs > 0L }
+        val now = timeProvider()
+        return synchronized(lock) {
+            clearExpiredWakeupsLocked(now)
+            uploadWakeAtNs > 0L
+        }
     }
 
     override fun isDownloadThrottled(): Boolean {
         if (!enabled) return false
-        return synchronized(lock) { downloadWakeAtNs > 0L }
+        val now = timeProvider()
+        return synchronized(lock) {
+            clearExpiredWakeupsLocked(now)
+            downloadWakeAtNs > 0L
+        }
+    }
+
+    private fun clearExpiredWakeupsLocked(now: Long) {
+        if (downloadWakeAtNs > 0L && now >= downloadWakeAtNs) downloadWakeAtNs = 0L
+        if (uploadWakeAtNs > 0L && now >= uploadWakeAtNs) uploadWakeAtNs = 0L
     }
 
     override fun maxTransferChunkBytes(defaultBytes: Int): Int {
@@ -145,6 +178,14 @@ class TokenBucketTrafficShaper(
             if (!enabled) return true
             val bucket = if (upload) uploadBucket else downloadBucket
             if (bucket == null) return true
+            // A request larger than the whole bucket capacity would only be charged partially
+            // (TokenBucket caps at capacity) while the full payload is sent. Reject it instead
+            // so the configured rate can never be exceeded; callers bound chunks to capacity.
+            if (bytes.toLong() > bucket.capacityBytes) {
+                val wake = now + NANOS_PER_SECOND
+                if (upload) uploadWakeAtNs = wake else downloadWakeAtNs = wake
+                return false
+            }
             return when (val result = bucket.consume(bytes, now)) {
                 is TokenBucket.ConsumeResult.Allowed -> {
                     if (upload) uploadWakeAtNs = 0L else downloadWakeAtNs = 0L
@@ -172,6 +213,7 @@ class TokenBucketTrafficShaper(
         private const val MIN_RWND_BYTES = 16_384L
         private const val MIN_BUFFER_BYTES = 4_096L
         private const val NANOS_PER_MS = 1_000_000L
+        private const val NANOS_PER_SECOND = 1_000_000_000L
 
         fun sanitizeRate(kbps: Int): Int = if (kbps <= 0) 0 else kbps.coerceIn(MIN_KBPS, MAX_KBPS)
     }

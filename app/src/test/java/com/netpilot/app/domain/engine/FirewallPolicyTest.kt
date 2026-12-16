@@ -72,7 +72,7 @@ class FirewallPolicyTest {
 
     @Test
     fun defaultExemptPackagesAreAllowedEvenInWhitelist() {
-        for (pkg in listOf("com.android.systemui", "com.google.android.gms", "com.android.vending", "com.android.providers.downloads")) {
+        for (pkg in listOf("com.netpilot.app", "com.android.systemui", "com.google.android.gms", "com.android.vending", "com.android.providers.downloads")) {
             assertTrue(
                 pkg,
                 FirewallPolicy.isAllowed(

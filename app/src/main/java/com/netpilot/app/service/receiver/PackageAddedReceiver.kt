@@ -3,8 +3,10 @@ package com.netpilot.app.service.receiver
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import com.netpilot.app.NetpilotApp
 import com.netpilot.app.domain.model.FirewallMode
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -27,12 +29,12 @@ class PackageAddedReceiver : BroadcastReceiver() {
             try {
                 val container = app.container
                 val catalog = container.appCatalogProvider
-                catalog.invalidate()
 
                 if (action == Intent.ACTION_PACKAGE_ADDED) {
-                    val info = catalog.resolvePackageInfo(packageName)
+                    val info = catalog.resolvePackageInfo(packageName) ?: return@launch
+                    catalog.invalidate()
                     val existing = container.firewallRepository.getRule(packageName)
-                    if (info != null && existing != null) {
+                    if (existing != null) {
                         container.firewallRepository.upsertRule(
                             existing.copy(
                                 uid = info.uid,
@@ -43,13 +45,25 @@ class PackageAddedReceiver : BroadcastReceiver() {
                     }
                     val mode = container.settingsRepository.firewallMode.first()
                     if (mode == FirewallMode.WHITELIST) {
-                        val label = info?.label ?: packageName
-                        container.notificationHelper.notifyNewAppInstalled(label)
+                        container.notificationHelper.notifyNewAppInstalled(info.label)
                     }
                 } else {
-                    container.firewallRepository.deleteRule(packageName)
+                    val stillInstalled = try {
+                        context.packageManager.getPackageInfo(packageName, 0)
+                        true
+                    } catch (_: PackageManager.NameNotFoundException) {
+                        false
+                    } catch (_: RuntimeException) {
+                        false
+                    }
+                    if (!stillInstalled) {
+                        catalog.invalidate()
+                        container.firewallRepository.deleteRule(packageName)
+                    }
                 }
-            } catch (_: RuntimeException) {
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
                 // Never crash in a broadcast receiver.
             } finally {
                 pendingResult.finish()

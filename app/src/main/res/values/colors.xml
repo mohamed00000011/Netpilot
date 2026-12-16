@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Matches LightBackground in ui/theme/Color.kt to avoid a white flash on launch. -->
+    <color name="launch_background">#E8F0F8</color>
+</resources>

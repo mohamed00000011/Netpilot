@@ -20,7 +20,7 @@ object FirewallUidPolicy {
     const val PORT_DOT = 853
 
     fun isDnsQuery(protocol: Int, dstPort: Int): Boolean =
-        (protocol == PROTOCOL_UDP && dstPort == PORT_DNS) ||
+        ((protocol == PROTOCOL_UDP || protocol == PROTOCOL_TCP) && dstPort == PORT_DNS) ||
             (protocol == PROTOCOL_TCP && dstPort == PORT_DOT)
 
     fun isAllowed(
@@ -32,9 +32,17 @@ object FirewallUidPolicy {
         isForeground: Boolean,
         protocol: Int,
         dstPort: Int,
+        temporaryAllowedPackages: Set<String> = emptySet(),
     ): Boolean {
         // System shared UID is always exempt (FW-02).
         if (uid == UID_SYSTEM) return true
+
+        // Temporary update-install bypass: allow all packages sharing the installer/scanner UID.
+        if (temporaryAllowedPackages.isNotEmpty() &&
+            packagesForUid.any { it in temporaryAllowedPackages }
+        ) {
+            return true
+        }
 
         // Root / DNS and unknown UIDs: blacklist allows temporarily, whitelist DNS-only.
         if (uid <= UID_INVALID || uid == UID_ROOT || uid == UID_DNS || packagesForUid.isEmpty()) {
@@ -51,7 +59,9 @@ object FirewallUidPolicy {
                 networkType = networkType,
                 rule = rule,
                 isForeground = isForeground,
-                isSystemException = packageName in FirewallPolicy.DEFAULT_EXEMPT_PACKAGES,
+                isSystemException = packageName == FirewallPolicy.SELF_PACKAGE_NAME ||
+                    packageName in FirewallPolicy.DEFAULT_EXEMPT_PACKAGES ||
+                    packageName in temporaryAllowedPackages,
             )
         }
     }

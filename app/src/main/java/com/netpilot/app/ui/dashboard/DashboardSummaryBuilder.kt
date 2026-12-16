@@ -51,6 +51,7 @@ data class DashboardSpeedSummary(
 object DashboardSummaryBuilder {
 
     const val TOP_APPS_LIMIT = 5
+    private const val UID_ALL_KEY = "uid:-1"
 
     /** Highest-usage apps first (ties by label), capped at [limit]. */
     fun topApps(
@@ -59,7 +60,7 @@ object DashboardSummaryBuilder {
     ): List<DashboardTopApp> {
         if (limit <= 0) return emptyList()
         val top = entries
-            .filter { it.totalBytes > 0L }
+            .filter { it.key != UID_ALL_KEY && it.totalBytes > 0L }
             .sortedWith(
                 compareByDescending<DashboardAppEntry> { it.totalBytes }
                     .thenBy { it.label.lowercase() },

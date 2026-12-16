@@ -25,9 +25,11 @@ object AnomalyDetector {
         lastAnomalyAlertAt: Long?,
         nowMs: Long,
     ): AnomalyEvent? {
+        if (packageName.isBlank()) return null
         if (firstSeenAt <= 0L || nowMs - firstSeenAt < MIN_BASELINE_HISTORY_MS) return null
-        if (lastAnomalyAlertAt != null && nowMs - lastAnomalyAlertAt < COOLDOWN_MS) return null
+        if (lastAnomalyAlertAt != null && lastAnomalyAlertAt <= nowMs && nowMs - lastAnomalyAlertAt < COOLDOWN_MS) return null
         if (windowBytes <= MIN_WINDOW_BYTES) return null
+        if (baselineHourlyAvgBytes.isNaN() || baselineHourlyAvgBytes < 0.0 || baselineHourlyAvgBytes.isInfinite()) return null
         if (windowBytes <= MULTIPLIER * baselineHourlyAvgBytes) return null
 
         return AnomalyEvent(

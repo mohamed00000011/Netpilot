@@ -39,11 +39,12 @@ object FirewallEntryMerger {
                     isSystemApp = app.isSystemApp,
                     rule = effectiveRule,
                     hasExplicitRule = saved != null,
+                    category = app.category,
                 ),
             )
         }
 
-        for (rule in savedRules) {
+        for (rule in rulesByPackage.values) {
             if (rule.packageName in installedByPackage) continue
             if (rule.packageName !in FirewallPolicy.DEFAULT_EXEMPT_PACKAGES) continue
             result.add(

@@ -147,6 +147,51 @@ class PacketCodecTest {
     }
 
     @Test
+    fun malformedIpv6AndUdpPacketsAreRejected() {
+        val validIpv6 = Udp.buildPacket(clientIp6, serverIp6, 1234, 53, byteArrayOf(1, 2))
+        // Truncated packet.
+        assertNull(IpParser.parse(validIpv6.copyOf(validIpv6.size - 1)))
+        // Payload length larger than the available bytes.
+        val lyingLength = validIpv6.copyOf().also {
+            it[4] = 0xFF.toByte()
+            it[5] = 0xFF.toByte()
+        }
+        assertNull(IpParser.parse(lyingLength))
+
+        // UDP length smaller than its own header.
+        val shortUdp = ByteArray(8).apply {
+            this[0] = 0x12; this[1] = 0x34
+            this[2] = 0x00; this[3] = 0x35
+            this[4] = 0x00; this[5] = 0x04
+        }
+        val shortIp = Ipv4.build(IpProtocol.UDP, clientIp, serverIp4, shortUdp)
+        assertNull(Udp.parse(IpParser.parse(shortIp)!!))
+
+        // UDP length larger than the IP payload.
+        val oversizedUdp = shortUdp.copyOf().also {
+            it[4] = 0x01; it[5] = 0x00
+        }
+        val oversizedIp = Ipv4.build(IpProtocol.UDP, clientIp, serverIp4, oversizedUdp)
+        assertNull(Udp.parse(IpParser.parse(oversizedIp)!!))
+    }
+
+    @Test
+    fun fragmentedIpv4IsFlaggedAndSkipped() {
+        val packet = Ipv4.build(IpProtocol.UDP, clientIp, serverIp4, ByteArray(8))
+        // More-fragments flag in flagsAndFragmentOffset (bytes 6..7).
+        packet[6] = 0x20
+        packet[7] = 0x00
+        // Recompute the IPv4 header checksum after editing the flags.
+        packet[10] = 0
+        packet[11] = 0
+        val checksum = Checksum.finish(Checksum.sumWords(packet, 0, 20))
+        Checksum.writeU16(packet, 10, checksum)
+        val parsed = IpParser.parse(packet)
+        assertNotNull(parsed)
+        assertTrue(parsed!!.isFragmented)
+    }
+
+    @Test
     fun icmpv4UnreachableEmbedsOriginalHeaderAndData() {
         val originalPacket = Udp.buildPacket(
             srcIp = clientIp,
