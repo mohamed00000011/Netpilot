@@ -8,6 +8,7 @@ data class FirewallAppInfo(
     val uid: Int,
     val label: String,
     val isSystemApp: Boolean,
+    val category: AppCategory = AppCategory.OTHER,
 )
 
 /**
@@ -20,6 +21,7 @@ data class FirewallAppEntry(
     val isSystemApp: Boolean,
     val rule: FirewallRule,
     val hasExplicitRule: Boolean,
+    val category: AppCategory = AppCategory.OTHER,
 )
 
 /**

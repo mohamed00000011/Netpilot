@@ -9,12 +9,13 @@ import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
 import android.view.inputmethod.InputMethodManager
+import com.netpilot.app.data.system.AppCatalogProvider
 import com.netpilot.app.data.system.PermissionHelper
 import com.netpilot.app.service.receiver.ScreenStateReceiver
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -31,11 +32,11 @@ class ForegroundAppTracker(
     private val pollIntervalMs: Long = DEFAULT_POLL_INTERVAL_MS,
     private val lookbackMs: Long = DEFAULT_LOOKBACK_MS,
     private val graceMs: Long = DEFAULT_GRACE_MS,
+    private val catalogProvider: AppCatalogProvider = AppCatalogProvider(context.applicationContext),
 ) : AutoCloseable {
 
     private val appContext = context.applicationContext
     private val usageStatsManager = appContext.getSystemService(UsageStatsManager::class.java)
-    private val packageManager = appContext.packageManager
     private val powerManager = appContext.getSystemService(PowerManager::class.java)
     private val lock = Any()
 
@@ -80,7 +81,10 @@ class ForegroundAppTracker(
         if (screenOn) {
             synchronized(lock) {
                 state.set(ForegroundEventFolder.onScreenOn(state.get()))
-                lastQueryEndMs.set(0L)
+                // Only events from this screen-on moment onward are relevant. Resetting to 0
+                // would replay every ACTIVITY_RESUMED from the last 24 hours and mark an app
+                // used before screen-off as still foreground (for example on the lock screen).
+                lastQueryEndMs.set(clock())
             }
             startTracking(initialLookback = true)
         } else {
@@ -111,6 +115,14 @@ class ForegroundAppTracker(
         packagesForUidCache.clear()
     }
 
+    /** Restarts polling if Usage Access was granted while the screen was already on. */
+    fun refreshPermissionIfNeeded() {
+        if (!running.get()) return
+        if (!hasUsageAccess && isScreenOn() && PermissionHelper.hasUsageAccess(appContext)) {
+            startTracking(initialLookback = true)
+        }
+    }
+
     override fun close() {
         stop()
     }
@@ -133,8 +145,11 @@ class ForegroundAppTracker(
             stopPolling()
             return
         }
-        val existing = scheduler ?: Executors.newSingleThreadScheduledExecutor { runnable ->
+        val existing = scheduler ?: ScheduledThreadPoolExecutor(1) { runnable ->
             Thread(runnable, "Netpilot-ForegroundTracker").apply { isDaemon = true }
+        }.apply {
+            removeOnCancelPolicy = true
+            executeExistingDelayedTasksAfterShutdownPolicy = false
         }.also { scheduler = it }
 
         pollFuture?.cancel(false)
@@ -162,12 +177,19 @@ class ForegroundAppTracker(
     }
 
     private fun runScan() {
+        try {
+            runScanInternal()
+        } catch (_: RuntimeException) {
+            // The periodic schedule must never die because of one unexpected exception.
+        }
+    }
+
+    private fun runScanInternal() {
         if (!running.get()) return
         val currentState = state.get()
         if (!currentState.screenOn) return
         if (!PermissionHelper.hasUsageAccess(appContext)) {
-            hasUsageAccess = false
-            stopPolling()
+            revokeUsageAccess()
             return
         }
         hasUsageAccess = true
@@ -182,8 +204,7 @@ class ForegroundAppTracker(
         val usageEvents = try {
             manager.queryEvents(from, now + 1L)
         } catch (_: SecurityException) {
-            hasUsageAccess = false
-            stopPolling()
+            revokeUsageAccess()
             return
         } catch (_: RuntimeException) {
             return
@@ -226,13 +247,17 @@ class ForegroundAppTracker(
         }
     }
 
+    private fun revokeUsageAccess() {
+        hasUsageAccess = false
+        stopPolling()
+        synchronized(lock) {
+            state.set(ForegroundEventFolder.onScreenOff(state.get()).copy(screenOn = isScreenOn()))
+        }
+    }
+
     private fun packagesForUid(uid: Int): List<String> {
         packagesForUidCache[uid]?.let { return it }
-        val packages = try {
-            packageManager.getPackagesForUid(uid)?.toList().orEmpty()
-        } catch (_: RuntimeException) {
-            emptyList()
-        }
+        val packages = catalogProvider.packagesForUid(uid)
         packagesForUidCache[uid] = packages
         return packages
     }

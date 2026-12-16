@@ -16,6 +16,8 @@ import com.netpilot.app.domain.model.NetworkType
  */
 object FirewallPolicy {
 
+    const val SELF_PACKAGE_NAME = "com.netpilot.app"
+
     val DEFAULT_EXEMPT_PACKAGES = setOf(
         "com.android.systemui",
         "com.google.android.gms",
@@ -25,15 +27,63 @@ object FirewallPolicy {
 
     val DEFAULT_EXEMPT_UIDS = setOf(0, 1000, 1051)
 
+    /**
+     * Known Android & OEM package installer and security-scanner companion packages that
+     * perform online APK verification ("Scanning...") before/during installation. These
+     * are NOT permanently exempted (except core [DEFAULT_EXEMPT_PACKAGES]); instead, only
+     * those installed on the device are temporarily allowed in memory while installing an
+     * app update and automatically restored afterward.
+     */
+    val KNOWN_INSTALLER_SCANNER_PACKAGES = setOf(
+        "com.android.packageinstaller",
+        "com.google.android.packageinstaller",
+        "com.android.vending",
+        "com.google.android.gms",
+        "com.android.providers.downloads",
+        // Xiaomi / Redmi / POCO (MIUI / HyperOS)
+        "com.miui.packageinstaller",
+        "com.miui.guardprovider",
+        "com.miui.securitycenter",
+        "com.xiaomi.market",
+        // Samsung (One UI)
+        "com.samsung.android.packageinstaller",
+        "com.samsung.android.lool",
+        "com.samsung.android.sm.devicesecurity",
+        "com.samsung.android.sm.devicesecurity.tcm",
+        // Oppo / Realme / OnePlus (ColorOS / Realme UI / OxygenOS)
+        "com.oplus.appdetail",
+        "com.coloros.safecenter",
+        "com.oplus.safecenter",
+        "com.oplus.securitypermission",
+        "com.coloros.securitypermission",
+        "com.heytap.market",
+        // Vivo / iQOO
+        "com.iqoo.secure",
+        "com.vivo.appstore",
+        // Huawei / Honor
+        "com.huawei.appmarket",
+        "com.huawei.systemmanager",
+        "com.hihonor.appmarket",
+        "com.hihonor.systemmanager",
+    )
+
     fun isAllowed(
         mode: FirewallMode,
         networkType: NetworkType,
         rule: FirewallRule?,
         isForeground: Boolean,
         isSystemException: Boolean = false,
+        temporaryAllowedPackages: Set<String> = emptySet(),
     ): Boolean {
         if (isSystemException) return true
-        if (rule != null && rule.packageName in DEFAULT_EXEMPT_PACKAGES) return true
+        if (rule != null && (
+                rule.packageName == SELF_PACKAGE_NAME ||
+                    rule.packageName in DEFAULT_EXEMPT_PACKAGES ||
+                    rule.packageName in temporaryAllowedPackages
+                )
+        ) {
+            return true
+        }
 
         val networkAllowed = when (mode) {
             FirewallMode.BLACKLIST -> {

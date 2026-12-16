@@ -1,5 +1,8 @@
 package com.netpilot.app.service.vpn
 
+import com.netpilot.app.domain.engine.TcpFlowPolicy
+import com.netpilot.app.domain.engine.TunLoopPolicy
+import com.netpilot.app.domain.model.NetworkType
 import com.netpilot.app.service.vpn.packet.Icmp
 import com.netpilot.app.service.vpn.packet.IpParser
 import com.netpilot.app.service.vpn.packet.IpPacket
@@ -24,6 +27,7 @@ import java.nio.channels.SocketChannel
 import java.util.ArrayDeque
 import java.util.Random
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -39,9 +43,12 @@ class TunForwarder(
     private val evaluator: FirewallEvaluator,
     private val tracker: ForegroundAppTracker,
     private val trafficShaper: TrafficShaper = NoOpTrafficShaper,
+    private val onBlockedAttempt: (Int, String, NetworkType) -> Unit = { _, _, _ -> },
+    private val isSpeedShapingExempt: (Int) -> Boolean = { false },
 ) {
 
     private val running = AtomicBoolean(false)
+    private val wakeUpRequested = AtomicBoolean(false)
     private val inbound = LinkedBlockingQueue<ByteArray>(INBOUND_CAPACITY)
     private val outbound = LinkedBlockingQueue<ByteArray>(OUTBOUND_CAPACITY)
 
@@ -53,6 +60,8 @@ class TunForwarder(
 
     private val tcpSessions = HashMap<FlowKey, TcpSession>()
     private val udpSessions = HashMap<FlowKey, UdpSession>()
+    private var tcpRoundRobinCursor = 0
+    private var udpRoundRobinCursor = 0
     private val random = Random()
     private val readBuffer: ByteBuffer = ByteBuffer.allocate(READ_CHUNK_BYTES)
     private val udpReadBuffer: ByteBuffer = ByteBuffer.allocate(MAX_UDP_DATAGRAM)
@@ -75,21 +84,46 @@ class TunForwarder(
         }
     }
 
-    fun stop() {
+    /**
+     * Stops the forwarder. With [awaitThreads] true the caller waits (bounded) for the
+     * selector thread to send RSTs and for the writer to drain them; shutdown passes false
+     * so the Android main thread is never blocked by joins.
+     */
+    /**
+     * Wakes the selector thread immediately and asks it to re-evaluate TCP/UDP interest
+     * for all active sessions (used after live rate updates or disabling shaping, v1.0.10).
+     */
+    fun wakeUp() {
+        wakeUpRequested.set(true)
+        selector?.wakeup()
+    }
+
+    fun stop(awaitThreads: Boolean = true) {
         if (!running.compareAndSet(true, false)) return
         selector?.wakeup()
-        writerThread?.interrupt()
-        readerThread?.interrupt()
         selectorThread?.interrupt()
+        readerThread?.interrupt()
+        if (!awaitThreads) {
+            writerThread?.interrupt()
+            return
+        }
+        // The selector thread's finally block enqueues RSTs for open TCP sessions; wait for
+        // it before interrupting the writer so those RSTs can still be flushed to the TUN.
         try {
             selectorThread?.join(600L)
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
         }
+        writerThread?.interrupt()
         try {
             writerThread?.join(300L)
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
+        }
+        try {
+            tunInput.close()
+        } catch (_: IOException) {
+            // Unblock readerThread after writerThread has flushed queued RSTs.
         }
         try {
             readerThread?.join(200L)
@@ -121,14 +155,30 @@ class TunForwarder(
 
     private fun runWriterLoop() {
         try {
-            while (running.get()) {
+            while (true) {
                 val packet = try {
-                    outbound.take()
+                    if (running.get()) {
+                        outbound.take()
+                    } else {
+                        outbound.poll(WRITER_POLL_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                    }
                 } catch (_: InterruptedException) {
-                    break
+                    if (!running.get()) break else continue
+                }
+                if (packet == null) {
+                    // Keep draining briefly after stop() so queued TCP RSTs are delivered.
+                    if (!running.get()) break else continue
                 }
                 try {
                     tunOutput.write(packet)
+                } catch (_: IOException) {
+                    break
+                }
+            }
+            while (true) {
+                val remaining = outbound.poll() ?: break
+                try {
+                    tunOutput.write(remaining)
                 } catch (_: IOException) {
                     break
                 }
@@ -141,22 +191,41 @@ class TunForwarder(
     private fun runSelectorLoop(sel: Selector) {
         try {
             while (running.get()) {
-                drainInbound()
-                if (inbound.isNotEmpty()) continue
                 try {
-                    val timeout = computeSelectTimeoutMs()
-                    sel.select(timeout)
-                } catch (_: IOException) {
-                    break
+                    drainInbound()
+                    if (inbound.isNotEmpty()) {
+                        // Never call sel.select(0L) here: 0L means infinite wait, whereas
+                        // selectNow() polls ready channels immediately before draining inbound.
+                        try {
+                            sel.selectNow()
+                        } catch (_: IOException) {
+                            break
+                        }
+                    } else {
+                        val timeout = if (tcpSessions.isEmpty() && udpSessions.isEmpty()) {
+                            // Zero sessions active: sleep indefinitely until reader calls wakeup().
+                            0L
+                        } else {
+                            computeSelectTimeoutMs()
+                        }
+                        try {
+                            sel.select(timeout)
+                        } catch (_: IOException) {
+                            break
+                        }
+                    }
+                    if (!running.get()) break
+                    if (wakeUpRequested.getAndSet(false)) {
+                        refreshAllInterests()
+                    }
+                    val nowMs = System.currentTimeMillis()
+                    processSelectedKeys(sel)
+                    pumpShapedSessions(nowMs)
+                    sweepSessions(nowMs)
+                } catch (_: RuntimeException) {
+                    // Never let one bad iteration kill the selector thread silently.
                 }
-                if (!running.get()) break
-                val nowMs = System.currentTimeMillis()
-                processSelectedKeys(sel)
-                pumpShapedSessions(nowMs)
-                sweepSessions(nowMs)
             }
-        } catch (_: RuntimeException) {
-            // Loop exit is handled by finally cleanup.
         } finally {
             closeAllSessions()
             try {
@@ -168,39 +237,81 @@ class TunForwarder(
     }
 
     private fun computeSelectTimeoutMs(): Long {
-        // Foreground/background policy transitions must react quickly.
-        val shaperDelay = trafficShaper.nextWakeupDelayMs()
-        return if (shaperDelay > 0L) {
-            minOf(SELECT_TIMEOUT_MS, shaperDelay.coerceAtLeast(1L))
-        } else {
-            SELECT_TIMEOUT_MS
+        // Foreground/background policy transitions must react quickly; when nothing needs
+        // attention the loop sleeps for a full second to save battery (docs/05 §6.5).
+        return TunLoopPolicy.selectTimeoutMs(
+            shaperDelayMs = trafficShaper.nextWakeupDelayMs(),
+            hasUrgentTimers = hasUrgentTimers(),
+        )
+    }
+
+    /** Re-evaluates selector interest for every active session (selector thread only). */
+    private fun refreshAllInterests() {
+        for (session in tcpSessions.values) {
+            if (session.state != TcpState.CLOSED) updateTcpInterest(session)
         }
+        for (session in udpSessions.values) {
+            updateUdpInterest(session)
+        }
+    }
+
+    /** True when a session has a pending handshake, unacknowledged data or queued bytes. */
+    private fun hasUrgentTimers(): Boolean {
+        for (session in tcpSessions.values) {
+            if (session.state == TcpState.CLOSED) continue
+            if (session.state == TcpState.CONNECTING || session.state == TcpState.SYN_RECEIVED) return true
+            if (session.unacked.isNotEmpty()) return true
+            if (!session.uploadQueue.isEmpty || !session.downloadQueue.isEmpty) return true
+        }
+        for (session in udpSessions.values) {
+            if (session.pendingUpload.isNotEmpty() || session.pendingDownload.isNotEmpty()) return true
+        }
+        return false
     }
 
     /** Retries throttled upload/download queues when the shaper wake timer fires. */
     private fun pumpShapedSessions(nowMs: Long) {
-        if (!trafficShaper.enabled) {
-            // Drain any queue left over right after shaping was disabled.
-            for (session in ArrayList(udpSessions.values)) {
-                if (session.pendingUpload.isNotEmpty()) flushUdpUpload(session, nowMs)
-                if (session.pendingDownload.isNotEmpty()) flushUdpDownload(session, nowMs)
+        // Process DNS UDP sessions first so name resolution is never starved at 64 Kbps,
+        // then rotate remaining UDP and TCP sessions round-robin.
+        val udpSnapshot = ArrayList(udpSessions.values)
+        if (udpSnapshot.isNotEmpty()) {
+            val dnsFirst = ArrayList<UdpSession>(udpSnapshot.size)
+            val otherUdp = ArrayList<UdpSession>(udpSnapshot.size)
+            for (s in udpSnapshot) {
+                if (s.isDns) dnsFirst.add(s) else otherUdp.add(s)
+            }
+            for (session in dnsFirst) {
+                flushUdpUpload(session, nowMs)
+                flushUdpDownload(session, nowMs)
                 updateUdpInterest(session)
             }
-            return
+            if (otherUdp.isNotEmpty()) {
+                val start = udpRoundRobinCursor % otherUdp.size
+                for (offset in otherUdp.indices) {
+                    val session = otherUdp[(start + offset) % otherUdp.size]
+                    flushUdpUpload(session, nowMs)
+                    flushUdpDownload(session, nowMs)
+                    updateUdpInterest(session)
+                }
+                udpRoundRobinCursor = (start + 1) % otherUdp.size
+            }
         }
+
+        // TCP queues must be pumped even while shaping is disabled: when the shaper was turned
+        // off mid-transfer the upload/download queues still hold data and OP_WRITE may have
+        // been dropped, so skipping this loop would leave the connection stuck forever.
         val tcpSnapshot = ArrayList(tcpSessions.values)
-        for (session in tcpSnapshot) {
-            if (session.state == TcpState.CLOSED) continue
-            flushUpload(session, nowMs)
-            if (session.state == TcpState.CLOSED) continue
-            pumpDownload(session, nowMs)
-            updateTcpInterest(session)
-        }
-        val udpSnapshot = ArrayList(udpSessions.values)
-        for (session in udpSnapshot) {
-            flushUdpUpload(session, nowMs)
-            flushUdpDownload(session, nowMs)
-            updateUdpInterest(session)
+        if (tcpSnapshot.isNotEmpty()) {
+            val start = tcpRoundRobinCursor % tcpSnapshot.size
+            for (offset in tcpSnapshot.indices) {
+                val session = tcpSnapshot[(start + offset) % tcpSnapshot.size]
+                if (session.state == TcpState.CLOSED) continue
+                flushUpload(session, nowMs)
+                if (session.state == TcpState.CLOSED) continue
+                pumpDownload(session, nowMs)
+                updateTcpInterest(session)
+            }
+            tcpRoundRobinCursor = (start + 1) % tcpSnapshot.size
         }
     }
 
@@ -271,11 +382,25 @@ class TunForwarder(
             dstPort = tcp.dstPort,
         )
         val existing = tcpSessions[key]
-        val uid = existing?.uid ?: uidResolver.resolve(
-            IpProtocol.TCP, ip.srcIp, tcp.srcPort, ip.dstIp, tcp.dstPort,
-        )
+        // A previously unresolved UID (-1) is retried so a rule is never missed for the whole
+        // lifetime of the connection just because the socket was not readable on the first SYN.
+        val uid = when {
+            existing != null && existing.uid >= 0 -> existing.uid
+            existing != null && nowMs - existing.lastUidResolveMs < UID_RETRY_INTERVAL_MS -> existing.uid
+            else -> {
+                val resolved = uidResolver.resolve(
+                    IpProtocol.TCP, ip.srcIp, tcp.srcPort, ip.dstIp, tcp.dstPort,
+                )
+                if (existing != null) {
+                    existing.lastUidResolveMs = nowMs
+                    if (resolved >= 0) existing.uid = resolved
+                }
+                resolved
+            }
+        }
         val allowed = evaluator.isAllowed(uid, IpProtocol.TCP, tcp.dstPort, nowMs)
         if (!allowed) {
+            reportBlockedAttempt(uid, nowMs)
             if (existing != null) {
                 abortTcpSession(existing, sendRst = true)
             } else {
@@ -335,6 +460,10 @@ class TunForwarder(
         nowMs: Long,
     ) {
         val sel = selector ?: return
+        if (tcpSessions.size >= MAX_TCP_SESSIONS) {
+            Tcp.buildRstFor(ip, syn)?.let { enqueue(it) }
+            return
+        }
         val channel = try {
             SocketChannel.open()
         } catch (_: IOException) {
@@ -441,8 +570,7 @@ class TunForwarder(
             seq = session.ourIsn,
             ack = session.expectedAppSeq,
             flags = TcpFlags.SYN or TcpFlags.ACK,
-            window = advertisedWindowField(session),
-            mss = session.mss,
+            window = advertisedWindowField(session, unscaled = true),
             windowScale = if (session.wsNegotiated) session.ourScale else null,
         )
         enqueue(packet)
@@ -477,6 +605,7 @@ class TunForwarder(
                 val segmentEnd = Tcp.seqAdd(segment.seq, totalLength)
                 if (Tcp.seqDiff(segmentEnd, ack) <= 0) {
                     session.unacked.removeFirst()
+                    session.unackedBytes -= segment.data.size.toLong()
                     if (segment.fin) session.finAckedByApp = true
                 } else {
                     val ackedInSegment = Tcp.seqDiff(ack, segment.seq)
@@ -491,6 +620,7 @@ class TunForwarder(
                         val finConsumed = segment.fin && dropBytes == segment.data.size &&
                             ackedInSegment > segment.data.size.toLong()
                         session.unacked.removeFirst()
+                        session.unackedBytes -= dropBytes.toLong()
                         if (finConsumed) {
                             session.finAckedByApp = true
                         } else {
@@ -533,12 +663,13 @@ class TunForwarder(
                 // Gap: request retransmission with duplicate ACK.
                 sendAck(session, nowMs)
             } else {
-                val skip = (-diff).toInt()
-                if (skip < data.size) {
+                if (diff > -data.size.toLong()) {
+                    val skip = (-diff).toInt()
                     val accepted = if (skip > 0) data.copyOfRange(skip, data.size) else data
-                    val queueLimit = trafficShaper.maxUploadQueueBytes(MAX_UPLOAD_BUFFER)
+                    val queueLimit = if (isSpeedShapingExempt(session.uid)) MAX_UPLOAD_BUFFER else trafficShaper.maxUploadQueueBytes(MAX_UPLOAD_BUFFER)
                     if (session.uploadQueue.size + accepted.size <= queueLimit) {
                         session.uploadQueue.append(accepted)
+                        EngineTrafficCounters.addUpload(accepted.size)
                         session.expectedAppSeq = Tcp.seqAdd(session.expectedAppSeq, accepted.size.toLong())
                         session.lastActiveMs = nowMs
                     }
@@ -565,14 +696,22 @@ class TunForwarder(
 
     private fun flushUpload(session: TcpSession, nowMs: Long) {
         if (!session.channel.isConnected) return
+        val exempt = isSpeedShapingExempt(session.uid)
+        val maxWindow = if (exempt) RECEIVE_WINDOW_BYTES else trafficShaper.advertisedReceiveWindowBytes(RECEIVE_WINDOW_BYTES)
+        val wasWindowZero = (maxWindow - session.uploadQueue.size) < session.mss
+        var discardedBytes = 0
         while (!session.uploadQueue.isEmpty) {
-            val transferLimit = minOf(
-                UPLOAD_CHUNK_BYTES,
-                trafficShaper.maxTransferChunkBytes(UPLOAD_CHUNK_BYTES),
-            )
+            val transferLimit = if (exempt) {
+                UPLOAD_CHUNK_BYTES
+            } else {
+                minOf(
+                    UPLOAD_CHUNK_BYTES,
+                    trafficShaper.maxTransferChunkBytes(UPLOAD_CHUNK_BYTES),
+                )
+            }
             val chunk = session.uploadQueue.peek(minOf(transferLimit, session.uploadQueue.size))
             if (chunk.isEmpty()) break
-            if (!trafficShaper.consumeUpload(session.flowKey.keyString(), chunk.size)) break
+            if (!exempt && !trafficShaper.consumeUpload(session.flowKey.keyString(), chunk.size)) break
             val buffer = ByteBuffer.wrap(chunk)
             val written = try {
                 session.channel.write(buffer)
@@ -580,9 +719,20 @@ class TunForwarder(
                 abortTcpSession(session, sendRst = true)
                 return
             }
-            if (written <= 0) break
+            if (written <= 0) {
+                // Nothing was accepted by the socket: give the reserved tokens back.
+                if (!exempt && written == 0) trafficShaper.refundUpload(chunk.size)
+                break
+            }
+            if (written < chunk.size && !exempt) {
+                trafficShaper.refundUpload(chunk.size - written)
+            }
             session.uploadQueue.discard(written)
+            discardedBytes += written
             session.lastActiveMs = nowMs
+        }
+        if (wasWindowZero && discardedBytes > 0 && (maxWindow - session.uploadQueue.size) >= session.mss) {
+            sendAck(session, nowMs)
         }
         if (session.uploadQueue.isEmpty && session.appFinReceived && !session.uploadShutdown) {
             try {
@@ -598,9 +748,13 @@ class TunForwarder(
 
     private fun readRemote(session: TcpSession, nowMs: Long) {
         var totalRead = 0
-        val bufferLimit = downloadBufferLimit()
+        val bufferLimit = if (isSpeedShapingExempt(session.uid)) MAX_DOWNLOAD_BUFFER else downloadBufferLimit()
         while (totalRead < MAX_READ_PER_EVENT && session.downloadQueue.size < bufferLimit) {
+            val remainingSpace = bufferLimit - session.downloadQueue.size
             readBuffer.clear()
+            if (remainingSpace < readBuffer.capacity()) {
+                readBuffer.limit(remainingSpace)
+            }
             val read = try {
                 session.channel.read(readBuffer)
             } catch (_: IOException) {
@@ -639,10 +793,15 @@ class TunForwarder(
             val available = session.appWindow.toLong() - outstanding
             if (available <= 0L) break
             if (!session.downloadQueue.isEmpty) {
-                val transferLimit = minOf(
-                    session.mss,
-                    trafficShaper.maxTransferChunkBytes(session.mss),
-                )
+                if (session.unackedBytes >= MAX_UNACKED_BYTES) break
+                val transferLimit = if (isSpeedShapingExempt(session.uid)) {
+                    session.mss
+                } else {
+                    minOf(
+                        session.mss,
+                        trafficShaper.maxTransferChunkBytes(session.mss),
+                    )
+                }
                 val size = minOf(
                     transferLimit.toLong(),
                     session.downloadQueue.size.toLong(),
@@ -650,7 +809,7 @@ class TunForwarder(
                 ).toInt()
                 if (size <= 0) break
                 val chunk = session.downloadQueue.peek(size)
-                if (!trafficShaper.consumeDownload(session.flowKey.keyString(), chunk.size)) break
+                if (!isSpeedShapingExempt(session.uid) && !trafficShaper.consumeDownload(session.flowKey.keyString(), chunk.size)) break
                 session.downloadQueue.discard(chunk.size)
                 val seq = session.nextSendSeq
                 session.nextSendSeq = Tcp.seqAdd(session.nextSendSeq, chunk.size.toLong())
@@ -666,9 +825,11 @@ class TunForwarder(
                     payload = chunk,
                 )
                 enqueue(packet)
+                EngineTrafficCounters.addDownload(chunk.size)
                 session.unacked.addLast(
                     SentSegment(seq = seq, data = chunk, fin = false, sentAtMs = nowMs, retries = 0),
                 )
+                session.unackedBytes += chunk.size.toLong()
                 session.lastActiveMs = nowMs
             } else if (session.remoteFinReceived && !session.finSentToApp) {
                 val seq = session.nextSendSeq
@@ -729,12 +890,12 @@ class TunForwarder(
             } else {
                 var value = 0
                 if (!session.remoteFinReceived &&
-                    session.downloadQueue.size < downloadBufferLimit() &&
-                    !trafficShaper.isDownloadThrottled()
+                    session.downloadQueue.size < (if (isSpeedShapingExempt(session.uid)) MAX_DOWNLOAD_BUFFER else downloadBufferLimit()) &&
+                    (isSpeedShapingExempt(session.uid) || !trafficShaper.isDownloadThrottled())
                 ) {
                     value = value or SelectionKey.OP_READ
                 }
-                if (!session.uploadQueue.isEmpty && !trafficShaper.isUploadThrottled()) {
+                if (!session.uploadQueue.isEmpty && (isSpeedShapingExempt(session.uid) || !trafficShaper.isUploadThrottled())) {
                     value = value or SelectionKey.OP_WRITE
                 }
                 value
@@ -765,7 +926,8 @@ class TunForwarder(
             session.downloadQueue.isEmpty &&
             session.finSentToApp &&
             session.finAckedByApp
-        if (downloadDone && session.appFinReceived) {
+        val uploadDone = session.uploadQueue.isEmpty && session.uploadShutdown
+        if (downloadDone && session.appFinReceived && uploadDone) {
             closeTcpSession(session, sendRst = false)
         }
     }
@@ -821,11 +983,23 @@ class TunForwarder(
             dstPort = datagram.dstPort,
         )
         val existing = udpSessions[key]
-        val uid = existing?.uid ?: uidResolver.resolve(
-            IpProtocol.UDP, ip.srcIp, datagram.srcPort, ip.dstIp, datagram.dstPort,
-        )
+        val uid = when {
+            existing != null && existing.uid >= 0 -> existing.uid
+            existing != null && nowMs - existing.lastUidResolveMs < UID_RETRY_INTERVAL_MS -> existing.uid
+            else -> {
+                val resolved = uidResolver.resolve(
+                    IpProtocol.UDP, ip.srcIp, datagram.srcPort, ip.dstIp, datagram.dstPort,
+                )
+                if (existing != null) {
+                    existing.lastUidResolveMs = nowMs
+                    if (resolved >= 0) existing.uid = resolved
+                }
+                resolved
+            }
+        }
         val allowed = evaluator.isAllowed(uid, IpProtocol.UDP, datagram.dstPort, nowMs)
         if (!allowed) {
+            reportBlockedAttempt(uid, nowMs)
             if (existing != null) {
                 closeUdpSession(existing)
                 udpSessions.remove(key)
@@ -855,7 +1029,7 @@ class TunForwarder(
         val flowKey = session.flowKey.keyString()
         while (session.pendingUpload.isNotEmpty()) {
             val payload = session.pendingUpload.first()
-            if (!trafficShaper.consumeUpload(flowKey, payload.size)) break
+            if (!isSpeedShapingExempt(session.uid) && !trafficShaper.consumeUpload(flowKey, payload.size)) break
             val written = try {
                 session.channel.write(ByteBuffer.wrap(payload))
             } catch (_: IOException) {
@@ -863,7 +1037,14 @@ class TunForwarder(
                 udpSessions.remove(session.flowKey)
                 return
             }
-            if (written <= 0) break
+            if (written <= 0) {
+                if (written == 0) trafficShaper.refundUpload(payload.size)
+                break
+            }
+            if (written < payload.size) {
+                trafficShaper.refundUpload(payload.size - written)
+            }
+            EngineTrafficCounters.addUpload(written)
             session.pendingUpload.removeFirst()
             session.lastActiveMs = nowMs
         }
@@ -873,7 +1054,7 @@ class TunForwarder(
         val flowKey = session.flowKey.keyString()
         while (session.pendingDownload.isNotEmpty()) {
             val payload = session.pendingDownload.first()
-            if (!trafficShaper.consumeDownload(flowKey, payload.size)) break
+            if (!isSpeedShapingExempt(session.uid) && !trafficShaper.consumeDownload(flowKey, payload.size)) break
             val packet = Udp.buildPacket(
                 srcIp = session.dstIp,
                 dstIp = session.srcIp,
@@ -882,6 +1063,7 @@ class TunForwarder(
                 payload = payload,
             )
             enqueue(packet)
+            EngineTrafficCounters.addDownload(payload.size)
             session.pendingDownload.removeFirst()
             session.lastActiveMs = nowMs
         }
@@ -950,7 +1132,10 @@ class TunForwarder(
         if (!key.isReadable) return
         val now = System.currentTimeMillis()
         var processed = 0
-        while (processed < MAX_UDP_READS_PER_EVENT) {
+        while (processed < MAX_UDP_READS_PER_EVENT &&
+            (isSpeedShapingExempt(session.uid) || !trafficShaper.isDownloadThrottled()) &&
+            session.pendingDownload.size < MAX_UDP_PENDING_QUEUE
+        ) {
             udpReadBuffer.clear()
             val read = try {
                 session.channel.read(udpReadBuffer)
@@ -961,6 +1146,18 @@ class TunForwarder(
             }
             if (read <= 0) break
             udpReadBuffer.flip()
+            // A datagram larger than the TUN MTU cannot be represented as a single IP packet;
+            // writing an oversized packet would be rejected, so drop it explicitly.
+            val maxPayload = if (session.dstIp.size == 16) {
+                TUN_MTU_BYTES - IPV6_UDP_HEADER_BYTES
+            } else {
+                TUN_MTU_BYTES - IPV4_UDP_HEADER_BYTES
+            }
+            if (read > maxPayload) {
+                udpReadBuffer.clear()
+                processed++
+                continue
+            }
             val payload = ByteArray(read)
             udpReadBuffer.get(payload)
             if (session.pendingDownload.size >= MAX_UDP_PENDING_QUEUE) {
@@ -978,7 +1175,7 @@ class TunForwarder(
         val key = session.selectionKey ?: return
         if (!key.isValid) return
         try {
-            val ops = if (!trafficShaper.isDownloadThrottled() &&
+            val ops = if ((isSpeedShapingExempt(session.uid) || !trafficShaper.isDownloadThrottled()) &&
                 session.pendingDownload.size < MAX_UDP_PENDING_QUEUE
             ) {
                 SelectionKey.OP_READ
@@ -1016,8 +1213,9 @@ class TunForwarder(
             }
             when {
                 session.state == TcpState.CONNECTING || session.state == TcpState.SYN_RECEIVED -> {
+                    val synBackoffMs = SYN_RETRANSMIT_MS shl session.synAckRetries.coerceAtMost(3)
                     if (session.state == TcpState.SYN_RECEIVED &&
-                        nowMs - session.synAckSentAtMs >= SYN_RETRANSMIT_MS
+                        nowMs - session.synAckSentAtMs >= synBackoffMs
                     ) {
                         if (nowMs - session.stateChangedAtMs > SYN_TIMEOUT_MS ||
                             session.synAckRetries >= MAX_SYN_RETRIES
@@ -1032,7 +1230,19 @@ class TunForwarder(
                     }
                 }
                 session.appFinReceived || session.remoteFinReceived || session.finSentToApp -> {
-                    if (nowMs - session.stateChangedAtMs > FIN_TIMEOUT_MS) {
+                    val hasPendingDelivery = TcpFlowPolicy.hasPendingDelivery(
+                        downloadQueueBytes = session.downloadQueue.size,
+                        unackedSegments = session.unacked.size,
+                        uploadQueueBytes = session.uploadQueue.size,
+                    )
+                    if (TcpFlowPolicy.shouldCloseFinSession(
+                            stateChangedAtMs = session.stateChangedAtMs,
+                            nowMs = nowMs,
+                            finTimeoutMs = FIN_TIMEOUT_MS,
+                            finDrainTimeoutMs = FIN_DRAIN_TIMEOUT_MS,
+                            hasPendingDelivery = hasPendingDelivery,
+                        )
+                    ) {
                         closeTcpSession(session, sendRst = false)
                     } else {
                         retransmitDue(session, nowMs)
@@ -1061,7 +1271,8 @@ class TunForwarder(
 
     private fun retransmitDue(session: TcpSession, nowMs: Long) {
         val oldest = session.unacked.firstOrNull() ?: return
-        if (nowMs - oldest.sentAtMs >= RETRANSMIT_INTERVAL_MS) {
+        val backoffMs = RETRANSMIT_INTERVAL_MS shl oldest.retries.coerceAtMost(4)
+        if (nowMs - oldest.sentAtMs >= backoffMs) {
             retransmitOldest(session, nowMs)
         }
     }
@@ -1069,7 +1280,9 @@ class TunForwarder(
     private fun closeAllSessions() {
         val tcpSnapshot = ArrayList(tcpSessions.values)
         for (session in tcpSnapshot) {
-            closeTcpSession(session, sendRst = false)
+            // Tell the app its connection is gone instead of leaving a socket that thinks it
+            // is ESTABLISHED with stale sequence numbers.
+            closeTcpSession(session, sendRst = true)
         }
         tcpSessions.clear()
         val udpSnapshot = ArrayList(udpSessions.values)
@@ -1081,13 +1294,23 @@ class TunForwarder(
 
     // ---------------------------------------------------------------- Utilities
 
-    private fun advertisedWindowField(session: TcpSession): Int {
-        val windowBytes = trafficShaper.advertisedReceiveWindowBytes(RECEIVE_WINDOW_BYTES)
-        return if (session.wsNegotiated) {
-            (windowBytes ushr session.ourScale).coerceAtLeast(1).coerceAtMost(0xFFFF)
-        } else {
-            minOf(windowBytes, 0xFFFF)
+    private fun reportBlockedAttempt(uid: Int, nowMs: Long) {
+        val attempt = evaluator.blockedAttempt(uid, nowMs) ?: return
+        try {
+            onBlockedAttempt(attempt.uid, attempt.packageName, attempt.networkType)
+        } catch (_: RuntimeException) {
+            // A notification callback failure must never break packet processing.
         }
+    }
+
+    private fun advertisedWindowField(session: TcpSession, unscaled: Boolean = false): Int {
+        val maxWindow = trafficShaper.advertisedReceiveWindowBytes(RECEIVE_WINDOW_BYTES)
+        val available = (maxWindow - session.uploadQueue.size).coerceAtLeast(0)
+        return TcpFlowPolicy.advertisedWindowField(
+            availableBytes = available,
+            windowScale = if (unscaled) 0 else session.ourScale,
+            wsNegotiated = !unscaled && session.wsNegotiated,
+        )
     }
 
     private fun downloadBufferLimit(): Int =
@@ -1167,7 +1390,7 @@ class TunForwarder(
 
     private class TcpSession(
         val flowKey: FlowKey,
-        val uid: Int,
+        var uid: Int,
         val srcIp: ByteArray,
         val dstIp: ByteArray,
         val srcPort: Int,
@@ -1183,6 +1406,7 @@ class TunForwarder(
         var stateChangedAtMs: Long,
     ) {
         var selectionKey: SelectionKey? = null
+        var lastUidResolveMs: Long = 0L
         var state: TcpState = TcpState.CONNECTING
         var expectedAppSeq: Long = Tcp.seqAdd(appIsn, 1L)
         var sendBaseSeq: Long = Tcp.seqAdd(ourIsn, 1L)
@@ -1197,6 +1421,7 @@ class TunForwarder(
         var finSeq: Long = 0L
         var finAckedByApp: Boolean = false
         var dupAckCount: Int = 0
+        var unackedBytes: Long = 0L
         val uploadQueue = ByteQueue()
         val downloadQueue = ByteQueue()
         val unacked = ArrayDeque<SentSegment>()
@@ -1214,6 +1439,7 @@ class TunForwarder(
         val isDns: Boolean,
     ) {
         var selectionKey: SelectionKey? = null
+        var lastUidResolveMs: Long = 0L
         val pendingUpload = ArrayDeque<ByteArray>()
         val pendingDownload = ArrayDeque<ByteArray>()
     }
@@ -1223,18 +1449,23 @@ class TunForwarder(
         const val MSS_IPV6 = 1440
         const val DNS_PORT = 53
         const val MAX_UDP_SESSIONS = 512
+        const val MAX_TCP_SESSIONS = 512
         private const val TUN_READ_BUFFER_BYTES = 32 * 1024
         private const val INBOUND_CAPACITY = 1_024
         private const val OUTBOUND_CAPACITY = 2_048
-        private const val SELECT_TIMEOUT_MS = 200L
+        private const val WRITER_POLL_TIMEOUT_MS = 500L
+        private const val TUN_MTU_BYTES = 1500
+        private const val IPV4_UDP_HEADER_BYTES = 20 + 8
+        private const val IPV6_UDP_HEADER_BYTES = 40 + 8
         private const val READ_CHUNK_BYTES = 16 * 1024
         private const val MAX_READ_PER_EVENT = 64 * 1024
         private const val UPLOAD_CHUNK_BYTES = 16 * 1024
         private const val MAX_UDP_DATAGRAM = 65_535
         private const val MAX_UDP_READS_PER_EVENT = 16
-        private const val MAX_UDP_PENDING_QUEUE = 64
+        private const val MAX_UDP_PENDING_QUEUE = 32
         private const val MAX_DOWNLOAD_BUFFER = 256 * 1024
         private const val MAX_UPLOAD_BUFFER = 256 * 1024
+        private const val MAX_UNACKED_BYTES = 256 * 1024
         private const val RECEIVE_WINDOW_BYTES = 256 * 1024
         private const val OUR_WINDOW_SCALE = 7
         private const val MAX_APP_WINDOW = 16 * 1024 * 1024
@@ -1244,8 +1475,10 @@ class TunForwarder(
         private const val MAX_SYN_RETRIES = 4
         private const val SYN_TIMEOUT_MS = 10_000L
         private const val FIN_TIMEOUT_MS = 10_000L
+        private const val FIN_DRAIN_TIMEOUT_MS = 120_000L
         private const val ESTABLISHED_IDLE_MS = 300_000L
         private const val UDP_DNS_TIMEOUT_MS = 30_000L
         private const val UDP_TIMEOUT_MS = 60_000L
+        private const val UID_RETRY_INTERVAL_MS = 250L
     }
 }

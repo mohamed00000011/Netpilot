@@ -78,11 +78,32 @@ object PermissionHelper {
         startSafely(context, Intent(Settings.ACTION_WIFI_SETTINGS))
     }
 
+    fun openVpnSettings(context: Context) {
+        startSafely(context, Intent(Settings.ACTION_VPN_SETTINGS))
+    }
+
+    fun openNotificationChannelSettings(context: Context, channelId: String) {
+        val channelIntent = Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS).apply {
+            putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+            putExtra(Settings.EXTRA_CHANNEL_ID, channelId)
+        }
+        if (!startSafely(context, channelIntent)) {
+            val appNotificationIntent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+            }
+            startSafely(context, appNotificationIntent)
+        }
+    }
+
     private fun startSafely(context: Context, intent: Intent): Boolean {
         return try {
             context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             true
         } catch (_: ActivityNotFoundException) {
+            false
+        } catch (_: SecurityException) {
+            false
+        } catch (_: RuntimeException) {
             false
         }
     }

@@ -21,7 +21,7 @@ object PackageCalculator {
     private const val MILLIS_PER_DAY = 86_400_000.0
 
     fun resolveCycleDay(yearMonth: YearMonth, renewalDay: Int): LocalDate =
-        yearMonth.atDay(minOf(renewalDay, yearMonth.lengthOfMonth()))
+        yearMonth.atDay(renewalDay.coerceIn(1, yearMonth.lengthOfMonth()))
 
     /** Returns [start, end) as dates for the cycle that contains [today]. */
     fun currentCycle(today: LocalDate, renewalDay: Int): Pair<LocalDate, LocalDate> {
@@ -44,18 +44,29 @@ object PackageCalculator {
         nowMs: Long,
         zoneId: ZoneId = ZoneId.systemDefault(),
     ): PackageForecast {
-        val zone = zoneId
-        val today = Instant.ofEpochMilli(nowMs).atZone(zone).toLocalDate()
+        val today = Instant.ofEpochMilli(nowMs).atZone(zoneId).toLocalDate()
         val (cycleStartDate, cycleEndDate) = currentCycle(today, pkg.cycleStartDay)
-        val cycleStartMs = cycleStartDate.atStartOfDay(zone).toInstant().toEpochMilli()
-        val cycleEndMs = cycleEndDate.atStartOfDay(zone).toInstant().toEpochMilli()
+        val cycleStartMs = cycleStartDate.atStartOfDay(zoneId).toInstant().toEpochMilli()
         val effectiveStartMs = maxOf(cycleStartMs, pkg.cycleResetAt ?: 0L, pkg.createdAt)
 
         val isFirstCycleWithInitial =
             pkg.initialUsedBytes > 0L && pkg.createdAt >= cycleStartMs && pkg.cycleResetAt == null
-        val countedInitial = if (isFirstCycleWithInitial) pkg.initialUsedBytes else 0L
+        val countedInitial = if (isFirstCycleWithInitial) pkg.initialUsedBytes.coerceAtLeast(0L) else 0L
 
-        val usedBytes = pkg.trackedDeltaBytes + countedInitial
+        val currentCycleKey = cycleKey(cycleStartDate, pkg.cycleResetAt)
+        // A stored delta belongs to the cycle it was measured in. After a renewal the sync
+        // has not run yet, so the old delta must not be shown as usage of the new cycle.
+        val trackedDeltaBytes = if (pkg.trackedCycleKey.isNotEmpty() && pkg.trackedCycleKey != currentCycleKey) {
+            0L
+        } else {
+            pkg.trackedDeltaBytes.coerceAtLeast(0L)
+        }
+
+        val usedBytes = if (trackedDeltaBytes > Long.MAX_VALUE - countedInitial) {
+            Long.MAX_VALUE
+        } else {
+            trackedDeltaBytes + countedInitial
+        }
         val remainingBytes = maxOf(0L, pkg.limitBytes - usedBytes)
         val usedPercent = if (pkg.limitBytes > 0L) {
             usedBytes.toDouble() / pkg.limitBytes.toDouble() * 100.0
@@ -64,7 +75,7 @@ object PackageCalculator {
         }
 
         val elapsedDays = maxOf(1.0, (nowMs - effectiveStartMs).toDouble() / MILLIS_PER_DAY)
-        val dailyAvgBytesPerDay = pkg.trackedDeltaBytes.toDouble() / elapsedDays
+        val dailyAvgBytesPerDay = trackedDeltaBytes.toDouble() / elapsedDays
 
         val estimatedDaysLeft: Int? = when {
             remainingBytes == 0L -> 0
@@ -91,7 +102,7 @@ object PackageCalculator {
             willLastUntilRenewal = willLastUntilRenewal,
             cycleStartDate = cycleStartDate,
             cycleEndDate = cycleEndDate,
-            cycleKey = cycleKey(cycleStartDate, pkg.cycleResetAt),
+            cycleKey = currentCycleKey,
         )
     }
 

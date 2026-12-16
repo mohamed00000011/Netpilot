@@ -144,9 +144,31 @@ class FirewallUidPolicyTest {
         )
         // Whitelist: only DNS (UDP/53 and TCP/853) for UID -1.
         assertTrue(FirewallUidPolicy.isAllowed(FirewallMode.WHITELIST, NetworkType.WIFI, -1, emptyList(), emptyMap(), true, 17, 53))
+        assertTrue(FirewallUidPolicy.isAllowed(FirewallMode.WHITELIST, NetworkType.WIFI, -1, emptyList(), emptyMap(), true, 6, 53))
         assertTrue(FirewallUidPolicy.isAllowed(FirewallMode.WHITELIST, NetworkType.WIFI, -1, emptyList(), emptyMap(), true, 6, 853))
         assertFalse(FirewallUidPolicy.isAllowed(FirewallMode.WHITELIST, NetworkType.WIFI, -1, emptyList(), emptyMap(), true, 17, 443))
         assertFalse(FirewallUidPolicy.isAllowed(FirewallMode.WHITELIST, NetworkType.WIFI, -1, emptyList(), emptyMap(), true, 6, 443))
+    }
+
+    @Test
+    fun clonedProfileKeysEnforceRulesIndependentlyFromPrimaryApp() {
+        val cloneKey = "clone:1010100:com.example.app"
+        val rules = mapOf(
+            "com.example.app" to rule("com.example.app", allowWifi = true, whitelistAllowed = true),
+            cloneKey to rule(cloneKey, allowWifi = false, whitelistAllowed = false),
+        )
+        assertTrue(
+            FirewallUidPolicy.isAllowed(
+                FirewallMode.BLACKLIST, NetworkType.WIFI, 10_100,
+                listOf("com.example.app"), rules, isForeground = true, protocol = 6, dstPort = 443,
+            ),
+        )
+        assertFalse(
+            FirewallUidPolicy.isAllowed(
+                FirewallMode.BLACKLIST, NetworkType.WIFI, 10_101_00,
+                listOf(cloneKey), rules, isForeground = true, protocol = 6, dstPort = 443,
+            ),
+        )
     }
 
     @Test

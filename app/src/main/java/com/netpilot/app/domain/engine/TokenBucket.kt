@@ -23,11 +23,13 @@ class TokenBucket(
     var capacityBytes: Long = capacityFor(rateBytesPerSec)
         private set
 
+    @get:Synchronized
     var availableTokens: Double = capacityBytes.toDouble()
         private set
 
     private var lastRefillNs: Long = nowNanos
 
+    @Synchronized
     fun consume(bytes: Int, nowNanos: Long): ConsumeResult {
         if (bytes <= 0) return ConsumeResult.Allowed(0)
         refill(nowNanos)
@@ -39,6 +41,7 @@ class TokenBucket(
         return ConsumeResult.Throttled(nanosUntilAvailable(bytes, nowNanos))
     }
 
+    @Synchronized
     fun nanosUntilAvailable(bytes: Int, nowNanos: Long): Long {
         if (bytes <= 0) return 0L
         refill(nowNanos)
@@ -49,12 +52,38 @@ class TokenBucket(
         return kotlin.math.ceil(waitNanos).toLong().coerceAtLeast(1L)
     }
 
+    @Synchronized
     fun updateRate(kbps: Int, nowNanos: Long = lastRefillNs) {
         require(kbps > 0) { "kbps must be positive" }
         refill(nowNanos)
-        rateBytesPerSec = bytesPerSecond(kbps)
+        val newRate = bytesPerSecond(kbps)
+        val raised = newRate > rateBytesPerSec
+        rateBytesPerSec = newRate
         capacityBytes = capacityFor(rateBytesPerSec)
-        availableTokens = availableTokens.coerceAtMost(capacityBytes.toDouble())
+        availableTokens = if (raised) {
+            // Raising the limit must not keep the connection throttled by the old slow
+            // bucket balance: refresh the bucket to the new capacity immediately (v1.0.10).
+            capacityBytes.toDouble()
+        } else {
+            availableTokens.coerceAtMost(capacityBytes.toDouble())
+        }
+    }
+
+    /** Refreshes the bucket to full capacity at [nowNanos] (e.g. when shaping is turned off). */
+    @Synchronized
+    fun refillToFull(nowNanos: Long = lastRefillNs) {
+        refill(nowNanos)
+        availableTokens = capacityBytes.toDouble()
+    }
+
+    /**
+     * Returns tokens that were reserved but not actually sent (partial/zero socket write).
+     * Tokens never exceed the bucket capacity.
+     */
+    @Synchronized
+    fun refund(bytes: Int) {
+        if (bytes <= 0) return
+        availableTokens = minOf(capacityBytes.toDouble(), availableTokens + bytes)
     }
 
     private fun refill(nowNanos: Long) {

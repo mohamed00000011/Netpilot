@@ -1,5 +1,7 @@
 package com.netpilot.app.ui.monitor
 
+import com.netpilot.app.domain.model.AppCategory
+
 /**
  * Pure Kotlin filtering, sorting and progress calculation for the Monitor list.
  * Used by MonitorViewModel and unit tested on the JVM.
@@ -15,6 +17,9 @@ data class MonitorEntryInput(
     val backgroundBytes: Long,
     val lastConnectedAt: Long?,
     val hasAnomaly: Boolean,
+    val uid: Int = 0,
+    val isCloned: Boolean = false,
+    val category: AppCategory = AppCategory.OTHER,
 ) {
     val totalBytes: Long
         get() = rxBytes + txBytes
@@ -34,14 +39,38 @@ data class MonitorListResult(
 
 object MonitorListBuilder {
 
+    private const val UID_ALL_KEY = "uid:-1"
+
     fun build(inputs: List<MonitorEntryInput>, query: String): MonitorListResult {
-        val totalRx = inputs.sumOf { it.rxBytes }
-        val totalTx = inputs.sumOf { it.txBytes }
+        val merged = LinkedHashMap<String, MonitorEntryInput>()
+        for (input in inputs) {
+            if (input.key == UID_ALL_KEY) continue
+            val existing = merged[input.key]
+            merged[input.key] = if (existing == null) {
+                input
+            } else {
+                existing.copy(
+                    label = existing.label.ifBlank { input.label },
+                    isSystemApp = existing.isSystemApp || input.isSystemApp,
+                    isDeleted = existing.isDeleted || input.isDeleted,
+                    rxBytes = existing.rxBytes + input.rxBytes,
+                    txBytes = existing.txBytes + input.txBytes,
+                    foregroundBytes = existing.foregroundBytes + input.foregroundBytes,
+                    backgroundBytes = existing.backgroundBytes + input.backgroundBytes,
+                    lastConnectedAt = maxOfNullable(existing.lastConnectedAt, input.lastConnectedAt),
+                    hasAnomaly = existing.hasAnomaly || input.hasAnomaly,
+                    isCloned = existing.isCloned || input.isCloned,
+                )
+            }
+        }
+        val visibleInputs = merged.values.toList()
+        val totalRx = visibleInputs.sumOf { it.rxBytes }
+        val totalTx = visibleInputs.sumOf { it.txBytes }
         val needle = query.trim()
         val filtered = if (needle.isEmpty()) {
-            inputs
+            visibleInputs
         } else {
-            inputs.filter { it.label.contains(needle, ignoreCase = true) }
+            visibleInputs.filter { it.label.contains(needle, ignoreCase = true) }
         }
         val sorted = filtered.sortedWith(
             compareByDescending<MonitorEntryInput> { it.totalBytes }
@@ -58,5 +87,11 @@ object MonitorListBuilder {
             totalTxBytes = totalTx,
             totalBytes = totalRx + totalTx,
         )
+    }
+
+    private fun maxOfNullable(a: Long?, b: Long?): Long? = when {
+        a == null -> b
+        b == null -> a
+        else -> maxOf(a, b)
     }
 }

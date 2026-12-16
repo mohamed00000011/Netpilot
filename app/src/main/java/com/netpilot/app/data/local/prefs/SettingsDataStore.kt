@@ -12,6 +12,7 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.netpilot.app.domain.model.DisplayUnit
 import com.netpilot.app.domain.model.FirewallMode
 import com.netpilot.app.domain.repository.SettingsRepository
+import com.netpilot.app.domain.repository.WifiDropGuardState
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -55,6 +56,22 @@ class SettingsDataStore(context: Context) : SettingsRepository {
 
     override val packageAlertsEnabled: Flow<Boolean> =
         dataStore.data.map { it[KEY_PACKAGE_ALERTS_ENABLED] ?: true }
+
+    override val blockedAttemptAlertsEnabled: Flow<Boolean> =
+        dataStore.data.map { it[KEY_BLOCKED_ATTEMPT_ALERTS_ENABLED] ?: true }
+
+    override val wifiDropGuardEnabled: Flow<Boolean> =
+        dataStore.data.map { it[KEY_WIFI_DROP_GUARD_ENABLED] ?: true }
+
+    override val wifiDropGuardState: Flow<WifiDropGuardState> =
+        dataStore.data.map { prefs ->
+            WifiDropGuardState(
+                active = prefs[KEY_WIFI_DROP_GUARD_ACTIVE] ?: false,
+                prevEnabled = prefs[KEY_WIFI_DROP_GUARD_PREV_ENABLED] ?: false,
+                prevDownloadKbps = prefs[KEY_WIFI_DROP_GUARD_PREV_DOWN_KBPS] ?: 0,
+                prevUploadKbps = prefs[KEY_WIFI_DROP_GUARD_PREV_UP_KBPS] ?: 0,
+            )
+        }
 
     override val showSpeedInNotification: Flow<Boolean> =
         dataStore.data.map { it[KEY_SHOW_SPEED_IN_NOTIFICATION] ?: false }
@@ -106,6 +123,32 @@ class SettingsDataStore(context: Context) : SettingsRepository {
         dataStore.edit { it[KEY_PACKAGE_ALERTS_ENABLED] = enabled }
     }
 
+    override suspend fun setBlockedAttemptAlertsEnabled(enabled: Boolean) {
+        dataStore.edit { it[KEY_BLOCKED_ATTEMPT_ALERTS_ENABLED] = enabled }
+    }
+
+    override suspend fun setWifiDropGuardEnabled(enabled: Boolean) {
+        dataStore.edit { it[KEY_WIFI_DROP_GUARD_ENABLED] = enabled }
+    }
+
+    override suspend fun setWifiDropGuardState(state: WifiDropGuardState) {
+        dataStore.edit {
+            it[KEY_WIFI_DROP_GUARD_ACTIVE] = state.active
+            it[KEY_WIFI_DROP_GUARD_PREV_ENABLED] = state.prevEnabled
+            it[KEY_WIFI_DROP_GUARD_PREV_DOWN_KBPS] = state.prevDownloadKbps
+            it[KEY_WIFI_DROP_GUARD_PREV_UP_KBPS] = state.prevUploadKbps
+        }
+    }
+
+    override suspend fun clearWifiDropGuardState() {
+        dataStore.edit {
+            it[KEY_WIFI_DROP_GUARD_ACTIVE] = false
+            it[KEY_WIFI_DROP_GUARD_PREV_ENABLED] = false
+            it[KEY_WIFI_DROP_GUARD_PREV_DOWN_KBPS] = 0
+            it[KEY_WIFI_DROP_GUARD_PREV_UP_KBPS] = 0
+        }
+    }
+
     override suspend fun setShowSpeedInNotification(enabled: Boolean) {
         dataStore.edit { it[KEY_SHOW_SPEED_IN_NOTIFICATION] = enabled }
     }
@@ -132,6 +175,12 @@ class SettingsDataStore(context: Context) : SettingsRepository {
         val KEY_AUTO_START_ON_BOOT = booleanPreferencesKey("auto_start_on_boot")
         val KEY_ANOMALY_ALERTS_ENABLED = booleanPreferencesKey("anomaly_alerts_enabled")
         val KEY_PACKAGE_ALERTS_ENABLED = booleanPreferencesKey("package_alerts_enabled")
+        val KEY_BLOCKED_ATTEMPT_ALERTS_ENABLED = booleanPreferencesKey("blocked_attempt_alerts_enabled")
+        val KEY_WIFI_DROP_GUARD_ENABLED = booleanPreferencesKey("wifi_drop_guard_enabled")
+        val KEY_WIFI_DROP_GUARD_ACTIVE = booleanPreferencesKey("wifi_drop_guard_active")
+        val KEY_WIFI_DROP_GUARD_PREV_ENABLED = booleanPreferencesKey("wifi_drop_guard_prev_enabled")
+        val KEY_WIFI_DROP_GUARD_PREV_DOWN_KBPS = intPreferencesKey("wifi_drop_guard_prev_down_kbps")
+        val KEY_WIFI_DROP_GUARD_PREV_UP_KBPS = intPreferencesKey("wifi_drop_guard_prev_up_kbps")
         val KEY_SHOW_SPEED_IN_NOTIFICATION = booleanPreferencesKey("show_speed_in_notification")
         val KEY_SPEED_SLIDERS_LINKED = booleanPreferencesKey("speed_sliders_linked")
         val KEY_DISPLAY_UNIT = stringPreferencesKey("display_unit")

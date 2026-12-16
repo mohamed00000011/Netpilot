@@ -32,9 +32,10 @@ class PackageAlertEvaluator(
     suspend fun evaluate(
         pkg: DataPackage,
         alertsEnabled: Boolean,
+        canNotify: Boolean = true,
         nowMs: Long = nowProvider(),
     ): List<Trigger> {
-        if (!alertsEnabled || !pkg.isActive || pkg.limitBytes <= 0L) return emptyList()
+        if (!alertsEnabled || !canNotify || !pkg.isActive || pkg.limitBytes <= 0L) return emptyList()
         val forecast = PackageCalculator.calculate(pkg, nowMs)
         if (forecast.usedPercent <= 0.0) return emptyList()
 
@@ -46,14 +47,21 @@ class PackageAlertEvaluator(
         for (threshold in thresholds) {
             if (forecast.usedPercent + EPSILON < threshold.toDouble()) continue
             if (threshold in alerted) continue
-            val rowId = alertLogDao.insert(
-                PackageAlertLogEntity(
-                    packageId = pkg.id,
-                    cycleKey = forecast.cycleKey,
-                    thresholdPercent = threshold,
-                    triggeredAt = nowMs,
-                ),
-            )
+            val rowId = try {
+                alertLogDao.insert(
+                    PackageAlertLogEntity(
+                        packageId = pkg.id,
+                        cycleKey = forecast.cycleKey,
+                        thresholdPercent = threshold,
+                        triggeredAt = nowMs,
+                    ),
+                )
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: RuntimeException) {
+                // The package may have been deleted while syncing; its FK insert fails.
+                -1L
+            }
             if (rowId > 0L) {
                 triggers += Trigger(
                     packageId = pkg.id,

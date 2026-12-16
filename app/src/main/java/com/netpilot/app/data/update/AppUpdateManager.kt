@@ -4,6 +4,9 @@ import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.provider.Settings
 import androidx.core.content.FileProvider
@@ -14,6 +17,8 @@ import com.netpilot.app.domain.engine.UpdateManifestParser
 import com.netpilot.app.domain.model.UpdateInfo
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
@@ -43,8 +48,9 @@ enum class InstallOutcome { INSTALLER_OPENED, PERMISSION_SETTINGS_OPENED, FAILED
 /**
  * In-app OTA updater (docs/08-roadmap-testing.md — M6).
  * Uses only HttpURLConnection from the JDK/Android SDK; no third-party HTTP libs.
- * Network access happens only when the user explicitly taps check/download, and
- * only HTTPS read-only GET requests to trusted GitHub Releases hosts are allowed.
+ * Network access happens for one silent version.json check on app open and when the
+ * user explicitly taps check/download, and only HTTPS read-only GET requests to
+ * trusted GitHub Releases hosts are allowed.
  */
 class AppUpdateManager(
     context: Context,
@@ -103,10 +109,13 @@ class AppUpdateManager(
      * cacheDir/updates/netpilot-update.apk via a .part file, reports progress
      * in 0f..1f and verifies SHA-256 when the manifest provides it.
      */
+    private val downloadMutex = Mutex()
+
     suspend fun downloadUpdate(
         info: UpdateInfo,
         onProgress: (Float) -> Unit,
-    ): UpdateDownloadResult = withContext(ioDispatcher) {
+    ): UpdateDownloadResult = downloadMutex.withLock {
+        withContext(ioDispatcher) {
         if (!AppVersionPolicy.isTrustedApkUrl(info.apkUrl)) {
             return@withContext UpdateDownloadResult.Failed(UpdateDownloadFailure.INVALID_URL)
         }
@@ -120,6 +129,7 @@ class AppUpdateManager(
         val partFile = File(dir, "$APK_FILE_NAME.part")
         val targetFile = updateApkFile()
         var connection: HttpURLConnection? = null
+        var succeeded = false
         try {
             connection = openGetConnection(info.apkUrl, ACCEPT_BINARY)
             val responseCode = connection.responseCode
@@ -149,21 +159,24 @@ class AppUpdateManager(
             }
             val expectedSha = info.sha256
             if (!expectedSha.isNullOrBlank()) {
-                val actualSha = Sha256.sha256Hex(partFile.readBytes())
+                val actualSha = Sha256.sha256Hex(partFile, SHA256_BUFFER_SIZE)
                 if (!actualSha.equals(expectedSha, ignoreCase = true)) {
-                    partFile.delete()
                     return@withContext UpdateDownloadResult.Failed(UpdateDownloadFailure.CHECKSUM_MISMATCH)
                 }
             }
             if (targetFile.exists()) targetFile.delete()
             if (!partFile.renameTo(targetFile)) {
-                partFile.copyTo(targetFile, overwrite = true)
-                partFile.delete()
+                try {
+                    partFile.copyTo(targetFile, overwrite = true)
+                } catch (io: IOException) {
+                    targetFile.delete()
+                    throw io
+                }
             }
+            succeeded = true
             onProgress(1f)
             UpdateDownloadResult.Success(targetFile)
         } catch (e: IOException) {
-            partFile.delete()
             val reason = if (isNetworkFailure(e)) {
                 UpdateDownloadFailure.NETWORK
             } else {
@@ -171,13 +184,18 @@ class AppUpdateManager(
             }
             UpdateDownloadResult.Failed(reason)
         } catch (_: SecurityException) {
-            partFile.delete()
             UpdateDownloadResult.Failed(UpdateDownloadFailure.INVALID_URL)
         } catch (_: IllegalArgumentException) {
-            partFile.delete()
             UpdateDownloadResult.Failed(UpdateDownloadFailure.INVALID_URL)
         } finally {
             connection?.disconnect()
+            if (partFile.exists()) {
+                partFile.delete()
+            }
+            if (!succeeded && targetFile.exists()) {
+                targetFile.delete()
+            }
+        }
         }
     }
 
@@ -186,9 +204,20 @@ class AppUpdateManager(
      * If the user has not allowed installs from this source yet, opens the
      * corresponding system settings screen instead.
      */
-    fun installDownloadedUpdate(): InstallOutcome {
+    fun installDownloadedUpdate(expectedSha256: String? = null): InstallOutcome {
         val file = updateApkFile()
         if (!file.isFile || file.length() <= 0L) return InstallOutcome.FAILED
+        if (!expectedSha256.isNullOrBlank()) {
+            val actualSha = try {
+                Sha256.sha256Hex(file, SHA256_BUFFER_SIZE)
+            } catch (_: IOException) {
+                ""
+            }
+            if (!actualSha.equals(expectedSha256, ignoreCase = true)) {
+                file.delete()
+                return InstallOutcome.FAILED
+            }
+        }
         if (!canRequestPackageInstalls()) {
             return if (openInstallPermissionSettings()) {
                 InstallOutcome.PERMISSION_SETTINGS_OPENED
@@ -242,7 +271,18 @@ class AppUpdateManager(
             if (!AppVersionPolicy.isTrustedReleaseUrl(currentUrl)) {
                 throw IllegalArgumentException("Untrusted update URL")
             }
-            val connection = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+            val parsedUrl = URL(currentUrl)
+            val underlyingNetwork = findUnderlyingNetwork()
+            val rawConnection = if (underlyingNetwork != null) {
+                try {
+                    underlyingNetwork.openConnection(parsedUrl)
+                } catch (_: Exception) {
+                    parsedUrl.openConnection()
+                }
+            } else {
+                parsedUrl.openConnection()
+            }
+            val connection = (rawConnection as HttpURLConnection).apply {
                 requestMethod = "GET"
                 instanceFollowRedirects = false
                 connectTimeout = CONNECT_TIMEOUT_MS
@@ -250,22 +290,46 @@ class AppUpdateManager(
                 setRequestProperty("Accept", accept)
                 setRequestProperty("User-Agent", USER_AGENT)
             }
-            connection.connect()
-            val code = connection.responseCode
-            if (code in REDIRECT_CODES) {
-                val location = connection.getHeaderField("Location")
+            try {
+                connection.connect()
+                val code = connection.responseCode
+                if (code in REDIRECT_CODES) {
+                    val location = connection.getHeaderField("Location")
+                    connection.disconnect()
+                    if (location.isNullOrBlank()) throw IOException("Redirect without Location")
+                    currentUrl = URL(URL(currentUrl), location).toString()
+                    return@repeat
+                }
+                if (code != HttpURLConnection.HTTP_OK) {
+                    connection.disconnect()
+                    throw IOException("HTTP $code")
+                }
+                return connection
+            } catch (t: Throwable) {
                 connection.disconnect()
-                if (location.isNullOrBlank()) throw IOException("Redirect without Location")
-                currentUrl = URL(URL(currentUrl), location).toString()
-                return@repeat
+                throw t
             }
-            if (code != HttpURLConnection.HTTP_OK) {
-                connection.disconnect()
-                throw IOException("HTTP $code")
-            }
-            return connection
         }
         throw IOException("Too many redirects")
+    }
+
+    @Suppress("DEPRECATION")
+    private fun findUnderlyingNetwork(): Network? {
+        val cm = appContext.getSystemService(ConnectivityManager::class.java) ?: return null
+        var fallback: Network? = null
+        var validated: Network? = null
+        for (network in cm.allNetworks) {
+            val caps = cm.getNetworkCapabilities(network) ?: continue
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
+            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
+            if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return network
+                if (validated == null) validated = network
+            }
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && fallback == null) fallback = network
+            if (fallback == null) fallback = network
+        }
+        return validated ?: fallback
     }
 
     private fun readLimited(input: java.io.InputStream, maxBytes: Int): ByteArray {
@@ -294,6 +358,7 @@ class AppUpdateManager(
         private const val CONNECT_TIMEOUT_MS = 15_000
         private const val READ_TIMEOUT_MS = 20_000
         private const val BUFFER_SIZE = 8 * 1024
+        private const val SHA256_BUFFER_SIZE = 8 * 1024
         private const val MAX_MANIFEST_BYTES = 64 * 1024
         private const val MAX_REDIRECTS = 5
         private const val UNKNOWN_LENGTH_PROGRESS = 0f

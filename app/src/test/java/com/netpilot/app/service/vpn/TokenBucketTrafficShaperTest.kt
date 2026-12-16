@@ -83,7 +83,7 @@ class TokenBucketTrafficShaperTest {
     }
 
     @Test
-    fun throttleFlagsTrackEachDirectionUntilConsumed() {
+    fun throttleFlagsTrackEachDirectionAndExpire() {
         val shaper = shaper(downloadKbps = 64, uploadKbps = 64)
         assertFalse(shaper.isDownloadThrottled())
         assertFalse(shaper.isUploadThrottled())
@@ -98,11 +98,33 @@ class TokenBucketTrafficShaperTest {
         assertTrue(shaper.isUploadThrottled())
 
         nowNs += 1_000_000_000L
-        assertTrue(shaper.consumeDownload("flow", 8000))
         assertFalse(shaper.isDownloadThrottled())
-        assertTrue(shaper.isUploadThrottled())
-        assertTrue(shaper.consumeUpload("flow", 8000))
         assertFalse(shaper.isUploadThrottled())
+        assertTrue(shaper.consumeDownload("flow", 8000))
+        assertTrue(shaper.consumeUpload("flow", 8000))
+        assertFalse(shaper.isDownloadThrottled())
+        assertFalse(shaper.isUploadThrottled())
+    }
+
+    @Test
+    fun throttleFlagsAndWakeupResetAutomaticallyAfterDeadline() {
+        val shaper = shaper(downloadKbps = 64, uploadKbps = 64)
+        assertTrue(shaper.consumeDownload("flow", 8000))
+        assertFalse(shaper.consumeDownload("flow", 8000))
+        assertTrue(shaper.consumeUpload("flow", 8000))
+        assertFalse(shaper.consumeUpload("flow", 8000))
+        assertTrue(shaper.isDownloadThrottled())
+        assertTrue(shaper.isUploadThrottled())
+        assertTrue(shaper.nextWakeupDelayMs() > 0L)
+
+        // Advance past the full refill deadline without consuming anything.
+        nowNs += 1_000_000_000L
+        assertFalse(shaper.isDownloadThrottled())
+        assertFalse(shaper.isUploadThrottled())
+        assertEquals(0L, shaper.nextWakeupDelayMs())
+        // A new consumption still works after the automatic reset.
+        assertTrue(shaper.consumeDownload("flow", 8000))
+        assertTrue(shaper.consumeUpload("flow", 8000))
     }
 
     @Test
@@ -129,18 +151,73 @@ class TokenBucketTrafficShaperTest {
     }
 
     @Test
-    fun enableAndDisableToggleBackpressure() {
+    fun raiseRateRefreshesTokensAndClearsWakeImmediately() {
         val shaper = shaper(downloadKbps = 64, uploadKbps = 64)
         assertTrue(shaper.consumeDownload("flow", 8000))
         assertFalse(shaper.consumeDownload("flow", 1000))
+        assertTrue(shaper.isDownloadThrottled())
+        assertTrue(shaper.nextWakeupDelayMs() > 0L)
+
+        // Raise the download limit live to 1 Mbps = 125,000 B/s at the same instant.
+        shaper.updateRates(downloadKbps = 1000, uploadKbps = 64, nowNanos = nowNs)
+        assertFalse(shaper.isDownloadThrottled())
+        assertEquals(0L, shaper.nextWakeupDelayMs())
+        // The bucket was refreshed to the new capacity without waiting for refill.
+        assertTrue(shaper.consumeDownload("flow", 125_000))
+        assertFalse(shaper.consumeDownload("flow", 1))
+    }
+
+    @Test
+    fun raiseUploadRateRefreshesUploadTokensAndClearsWake() {
+        val shaper = shaper(downloadKbps = 64, uploadKbps = 64)
+        assertTrue(shaper.consumeUpload("flow", 8000))
+        assertFalse(shaper.consumeUpload("flow", 1000))
+        assertTrue(shaper.isUploadThrottled())
+
+        shaper.updateRates(downloadKbps = 64, uploadKbps = 1000, nowNanos = nowNs)
+        assertFalse(shaper.isUploadThrottled())
+        assertEquals(0L, shaper.nextWakeupDelayMs())
+        assertTrue(shaper.consumeUpload("flow", 125_000))
+        assertFalse(shaper.consumeUpload("flow", 1))
+    }
+
+    @Test
+    fun unlimitedUpdateClearsWakeTimersAndRemovesDirectionLimit() {
+        val shaper = shaper(downloadKbps = 64, uploadKbps = 64)
+        assertTrue(shaper.consumeDownload("flow", 8000))
+        assertFalse(shaper.consumeDownload("flow", 1000))
+        assertTrue(shaper.isDownloadThrottled())
+
+        shaper.updateRates(downloadKbps = 0, uploadKbps = 0, nowNanos = nowNs)
+        assertFalse(shaper.isDownloadThrottled())
+        assertFalse(shaper.isUploadThrottled())
+        assertEquals(0L, shaper.nextWakeupDelayMs())
+        assertTrue(shaper.consumeDownload("flow", 1_000_000))
+    }
+
+    @Test
+    fun enableAndDisableToggleBackpressureAndRefreshesBuckets() {
+        val shaper = shaper(downloadKbps = 64, uploadKbps = 64)
+        assertTrue(shaper.consumeDownload("flow", 8000))
+        assertFalse(shaper.consumeDownload("flow", 1000))
+        assertTrue(shaper.consumeUpload("flow", 8000))
+        assertFalse(shaper.consumeUpload("flow", 1000))
+        assertTrue(shaper.isDownloadThrottled())
+        assertTrue(shaper.isUploadThrottled())
 
         shaper.setEnabled(false)
         assertTrue(shaper.consumeDownload("flow", 100_000))
+        assertTrue(shaper.consumeUpload("flow", 100_000))
         assertEquals(0L, shaper.nextWakeupDelayMs())
+        assertFalse(shaper.isDownloadThrottled())
+        assertFalse(shaper.isUploadThrottled())
 
+        // Re-enabling starts from a refreshed bucket instead of the old empty balance.
         shaper.setEnabled(true)
-        // Bucket still has no tokens at the same instant.
-        assertFalse(shaper.consumeDownload("flow", 1000))
+        assertTrue(shaper.consumeDownload("flow", 8000))
+        assertFalse(shaper.consumeDownload("flow", 1))
+        assertTrue(shaper.consumeUpload("flow", 8000))
+        assertFalse(shaper.consumeUpload("flow", 1))
     }
 
     @Test
@@ -165,6 +242,41 @@ class TokenBucketTrafficShaperTest {
         assertEquals(16_384, limited.maxTransferChunkBytes(16_384))
         assertEquals(256 * 1024, limited.downloadBufferBytes(256 * 1024))
         assertEquals(256 * 1024, limited.advertisedReceiveWindowBytes(256 * 1024))
+    }
+
+    @Test
+    fun refundUploadReturnsTokensAndClearsUploadWake() {
+        val shaper = shaper(downloadKbps = 64, uploadKbps = 64)
+        assertTrue(shaper.consumeUpload("flow", 8000))
+        assertFalse(shaper.consumeUpload("flow", 8000))
+        assertTrue(shaper.isUploadThrottled())
+
+        // The socket rejected the 8000 reserved bytes: everything goes back.
+        shaper.refundUpload(8000)
+        assertFalse(shaper.isUploadThrottled())
+        assertEquals(0L, shaper.nextWakeupDelayMs())
+        assertTrue(shaper.consumeUpload("flow", 8000))
+
+        // A partial write refunds only the unsent part.
+        assertTrue(shaper.consumeUpload("flow", 4000).not())
+        nowNs += 1_000_000_000L
+        assertTrue(shaper.consumeUpload("flow", 8000))
+        shaper.refundUpload(3000)
+        // Capacity is 8000, so the refund cannot create more than the burst size.
+        assertFalse(shaper.consumeUpload("flow", 8001))
+    }
+
+    @Test
+    fun refundDownloadRestoresTokensIndependentlyFromUpload() {
+        val shaper = shaper(downloadKbps = 64, uploadKbps = 64)
+        assertTrue(shaper.consumeDownload("flow", 8000))
+        assertFalse(shaper.consumeDownload("flow", 4000))
+        assertTrue(shaper.isDownloadThrottled())
+
+        shaper.refundDownload(4000)
+        assertFalse(shaper.isDownloadThrottled())
+        assertTrue(shaper.consumeDownload("flow", 4000))
+        assertTrue(shaper.consumeUpload("flow", 8000))
     }
 
     @Test

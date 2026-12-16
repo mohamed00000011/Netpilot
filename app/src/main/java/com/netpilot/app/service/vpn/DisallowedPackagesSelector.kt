@@ -23,8 +23,14 @@ object DisallowedPackagesSelector {
         speedLimitEnabled: Boolean,
         selfPackage: String,
         allPackagesByUid: Map<Int, List<String>> = emptyMap(),
+        temporaryAllowedPackages: Set<String> = emptySet(),
     ): Set<String> {
-        if (speedLimitEnabled) return setOf(selfPackage)
+        if (speedLimitEnabled) {
+            val result = LinkedHashSet<String>()
+            result.add(selfPackage)
+            result.addAll(temporaryAllowedPackages)
+            return result
+        }
 
         val rulesByPackage = rules.associateBy { it.packageName }
         val appsByUid = LinkedHashMap<Int, MutableList<FirewallAppInfo>>()
@@ -43,19 +49,21 @@ object DisallowedPackagesSelector {
             groupPackages.remove(selfPackage)
             if (groupPackages.isEmpty()) continue
 
-            val allAllowedAlways = groupPackages.all { packageName ->
+            val allAllowedAlways = groupPackages.any { it in temporaryAllowedPackages } || groupPackages.all { packageName ->
                 packageNameAllowedAlways(
                     packageName = packageName,
                     uid = uid,
                     rulesByPackage = rulesByPackage,
                     mode = mode,
                     networkType = networkType,
+                    temporaryAllowedPackages = temporaryAllowedPackages,
                 )
             }
             if (allAllowedAlways) {
                 disallowed.addAll(groupPackages)
             }
         }
+        disallowed.addAll(temporaryAllowedPackages)
         return disallowed
     }
 
@@ -65,16 +73,19 @@ object DisallowedPackagesSelector {
         rulesByPackage: Map<String, FirewallRule>,
         mode: FirewallMode,
         networkType: NetworkType,
+        temporaryAllowedPackages: Set<String> = emptySet(),
     ): Boolean {
         val rule = rulesByPackage[packageName]
         val systemException = uid in FirewallPolicy.DEFAULT_EXEMPT_UIDS ||
-            packageName in FirewallPolicy.DEFAULT_EXEMPT_PACKAGES
+            packageName in FirewallPolicy.DEFAULT_EXEMPT_PACKAGES ||
+            packageName in temporaryAllowedPackages
         val foregroundAllowed = FirewallPolicy.isAllowed(
             mode = mode,
             networkType = networkType,
             rule = rule,
             isForeground = true,
             isSystemException = systemException,
+            temporaryAllowedPackages = temporaryAllowedPackages,
         )
         if (!foregroundAllowed) return false
         if (!systemException && rule?.blockBackground == true) return false

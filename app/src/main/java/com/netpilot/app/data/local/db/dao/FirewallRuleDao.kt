@@ -22,6 +22,9 @@ interface FirewallRuleDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(rule: FirewallRuleEntity)
 
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(rules: List<FirewallRuleEntity>)
+
     @Query("DELETE FROM firewall_rules WHERE packageName = :packageName")
     suspend fun deleteByPackageName(packageName: String)
 }

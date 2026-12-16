@@ -14,6 +14,8 @@ data class ProcNetEntry(
 
 object ProcNetParser {
 
+    private val WHITESPACE_REGEX = Regex("\\s+")
+
     fun parseTable(text: String, ipv6: Boolean): List<ProcNetEntry> {
         val result = ArrayList<ProcNetEntry>()
         for (line in text.lineSequence()) {
@@ -24,7 +26,7 @@ object ProcNetParser {
     }
 
     fun parseLine(line: String, ipv6: Boolean): ProcNetEntry? {
-        val parts = line.trim().split(Regex("\\s+"))
+        val parts = line.trim().split(WHITESPACE_REGEX)
         if (parts.size < 8) return null
         if (parts[0] == "sl") return null
         val local = parseEndpoint(parts[1], ipv6) ?: return null

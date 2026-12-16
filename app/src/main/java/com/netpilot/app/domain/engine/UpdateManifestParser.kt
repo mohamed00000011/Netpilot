@@ -176,8 +176,10 @@ internal class MiniJsonParser(private val source: String) {
                         'u' -> {
                             if (index + 4 > source.length) throw IllegalArgumentException("Invalid unicode escape")
                             val hex = source.substring(index, index + 4)
-                            val code = hex.toIntOrNull(16)
-                                ?: throw IllegalArgumentException("Invalid unicode escape")
+                            if (!hex.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) {
+                                throw IllegalArgumentException("Invalid unicode escape")
+                            }
+                            val code = hex.toInt(16)
                             builder.append(code.toChar())
                             index += 4
                         }
@@ -224,7 +226,9 @@ internal class MiniJsonParser(private val source: String) {
         }
         val token = source.substring(start, index)
         return if (isFloat) {
-            token.toDoubleOrNull() ?: throw IllegalArgumentException("Invalid number '$token'")
+            val d = token.toDoubleOrNull() ?: throw IllegalArgumentException("Invalid number '$token'")
+            if (!d.isFinite()) throw IllegalArgumentException("Number out of range '$token'")
+            d
         } else {
             token.toLongOrNull() ?: throw IllegalArgumentException("Number out of range '$token'")
         }

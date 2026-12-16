@@ -38,10 +38,13 @@ object UsageAggregator {
         var txBackground = 0L
     }
 
-    fun alignToBucket(timestampMs: Long, bucketMs: Long = DEFAULT_BUCKET_MS): Long {
+    fun alignBucketStart(timestampMs: Long, bucketMs: Long = DEFAULT_BUCKET_MS): Long {
         require(bucketMs > 0) { "bucketMs must be positive" }
         return Math.floorDiv(timestampMs, bucketMs) * bucketMs
     }
+
+    fun alignToBucket(timestampMs: Long, bucketMs: Long = DEFAULT_BUCKET_MS): Long =
+        alignBucketStart(timestampMs, bucketMs)
 
     fun aggregate(
         samples: List<RawUsageSample>,
@@ -49,21 +52,23 @@ object UsageAggregator {
     ): List<UsageSnapshotRecord> {
         val map = LinkedHashMap<AggregateKey, MutableTotals>()
         for (sample in samples) {
-            if (sample.rxBytes <= 0L && sample.txBytes <= 0L) continue
+            val rx = sample.rxBytes.coerceAtLeast(0L)
+            val tx = sample.txBytes.coerceAtLeast(0L)
+            if (rx == 0L && tx == 0L) continue
             val key = AggregateKey(
                 uid = sample.uid,
                 packageName = sample.packageName,
                 networkType = sample.networkType,
                 networkIdentifier = sample.networkIdentifier,
-                bucketStart = alignToBucket(sample.timestampMs, bucketMs),
+                bucketStart = alignBucketStart(sample.timestampMs, bucketMs),
             )
             val totals = map.getOrPut(key) { MutableTotals() }
             if (sample.isBackground) {
-                totals.rxBackground += sample.rxBytes
-                totals.txBackground += sample.txBytes
+                totals.rxBackground = safeAdd(totals.rxBackground, rx)
+                totals.txBackground = safeAdd(totals.txBackground, tx)
             } else {
-                totals.rxForeground += sample.rxBytes
-                totals.txForeground += sample.txBytes
+                totals.rxForeground = safeAdd(totals.rxForeground, rx)
+                totals.txForeground = safeAdd(totals.txForeground, tx)
             }
         }
         return map.map { (key, totals) ->
@@ -87,16 +92,24 @@ object UsageAggregator {
         for (record in records) {
             val existing = map[record.packageName]
             map[record.packageName] = if (existing == null) {
-                record
+                record.copy(
+                    rxForegroundBytes = record.rxForegroundBytes.coerceAtLeast(0L),
+                    txForegroundBytes = record.txForegroundBytes.coerceAtLeast(0L),
+                    rxBackgroundBytes = record.rxBackgroundBytes.coerceAtLeast(0L),
+                    txBackgroundBytes = record.txBackgroundBytes.coerceAtLeast(0L),
+                )
             } else {
                 existing.copy(
-                    rxForegroundBytes = existing.rxForegroundBytes + record.rxForegroundBytes,
-                    txForegroundBytes = existing.txForegroundBytes + record.txForegroundBytes,
-                    rxBackgroundBytes = existing.rxBackgroundBytes + record.rxBackgroundBytes,
-                    txBackgroundBytes = existing.txBackgroundBytes + record.txBackgroundBytes,
+                    rxForegroundBytes = safeAdd(existing.rxForegroundBytes, record.rxForegroundBytes.coerceAtLeast(0L)),
+                    txForegroundBytes = safeAdd(existing.txForegroundBytes, record.txForegroundBytes.coerceAtLeast(0L)),
+                    rxBackgroundBytes = safeAdd(existing.rxBackgroundBytes, record.rxBackgroundBytes.coerceAtLeast(0L)),
+                    txBackgroundBytes = safeAdd(existing.txBackgroundBytes, record.txBackgroundBytes.coerceAtLeast(0L)),
                 )
             }
         }
         return map.values.toList()
     }
+
+    private fun safeAdd(a: Long, b: Long): Long =
+        if (a > Long.MAX_VALUE - b) Long.MAX_VALUE else a + b
 }

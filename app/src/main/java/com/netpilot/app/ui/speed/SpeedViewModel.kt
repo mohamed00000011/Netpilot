@@ -4,8 +4,13 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.netpilot.app.AppContainer
+import com.netpilot.app.domain.engine.NetworkSpeedPolicy
+import com.netpilot.app.domain.model.NetworkSpeedRule
+import com.netpilot.app.domain.model.NetworkType
 import com.netpilot.app.domain.model.SpeedPreset
 import com.netpilot.app.service.vpn.VpnStopReason
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -22,10 +27,16 @@ data class SpeedUiState(
     val uploadLimitKbps: Int = 0,
     val slidersLinked: Boolean = true,
     val presets: List<SpeedPreset> = emptyList(),
+    val isLoading: Boolean = true,
+    val loadError: Boolean = false,
     val vpnRunning: Boolean = false,
     val vpnStopReason: VpnStopReason = VpnStopReason.NONE,
     val liveRxBytesPerSec: Long = 0L,
     val liveTxBytesPerSec: Long = 0L,
+    val currentNetworkKey: String? = null,
+    val currentNetworkType: NetworkType? = null,
+    val currentNetworkName: String = "",
+    val networkRules: List<NetworkSpeedRule> = emptyList(),
 )
 
 class SpeedViewModel(private val container: AppContainer) : ViewModel() {
@@ -34,6 +45,7 @@ class SpeedViewModel(private val container: AppContainer) : ViewModel() {
     val uiState: StateFlow<SpeedUiState> = _uiState.asStateFlow()
 
     private var speedJob: Job? = null
+    private var presetsJob: Job? = null
 
     init {
         viewModelScope.launch {
@@ -56,11 +68,7 @@ class SpeedViewModel(private val container: AppContainer) : ViewModel() {
                 _uiState.update { it.copy(slidersLinked = linked) }
             }
         }
-        viewModelScope.launch {
-            container.speedRepository.observePresets().collect { presets ->
-                _uiState.update { it.copy(presets = presets) }
-            }
-        }
+        startObservingPresets()
         viewModelScope.launch {
             container.vpnController.state.collect { vpn ->
                 _uiState.update {
@@ -68,6 +76,57 @@ class SpeedViewModel(private val container: AppContainer) : ViewModel() {
                 }
             }
         }
+        viewModelScope.launch {
+            container.networkSpeedRuleRepository.observeRules().collect { rules ->
+                _uiState.update { it.copy(networkRules = rules) }
+            }
+        }
+        viewModelScope.launch {
+            container.networkStateProvider.observeNetworkChanges().collect {
+                refreshCurrentNetwork()
+            }
+        }
+        refreshCurrentNetwork()
+    }
+
+    fun refreshCurrentNetwork() {
+        val type = container.networkStateProvider.currentType()
+        val rawId = type?.let { container.networkStateProvider.currentIdentifier(it) }.orEmpty()
+        val key = NetworkSpeedPolicy.buildNetworkKey(type, rawId)
+        val displayName = when (type) {
+            NetworkType.WIFI -> rawId.trim()
+            NetworkType.MOBILE -> container.networkStateProvider.mobileCarrierName()
+                ?.takeIf { it.isNotBlank() }
+                ?: container.networkStateProvider.readableIdentifier(NetworkType.MOBILE, rawId)
+            null -> ""
+        }
+        _uiState.update {
+            it.copy(
+                currentNetworkKey = key,
+                currentNetworkType = type,
+                currentNetworkName = displayName,
+            )
+        }
+    }
+
+    private fun startObservingPresets() {
+        presetsJob?.cancel()
+        _uiState.update { it.copy(isLoading = true, loadError = false) }
+        presetsJob = viewModelScope.launch {
+            try {
+                container.speedRepository.observePresets().collect { presets ->
+                    _uiState.update { it.copy(presets = presets, isLoading = false, loadError = false) }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                _uiState.update { it.copy(isLoading = false, loadError = true) }
+            }
+        }
+    }
+
+    fun retryLoad() {
+        startObservingPresets()
     }
 
     fun onLiveSpeedActive(active: Boolean) {
@@ -94,6 +153,7 @@ class SpeedViewModel(private val container: AppContainer) : ViewModel() {
 
     fun setSpeedLimitEnabled(enabled: Boolean) {
         viewModelScope.launch {
+            container.networkSpeedCoordinator.clearGuardIfActive()
             container.settingsRepository.setSpeedLimitEnabled(enabled)
         }
     }
@@ -101,6 +161,7 @@ class SpeedViewModel(private val container: AppContainer) : ViewModel() {
     /** Enables shaping (using defaults if both limits are unlimited) and starts the VPN. */
     fun enableSpeedLimitAndStart() {
         viewModelScope.launch {
+            container.networkSpeedCoordinator.clearGuardIfActive()
             val settings = container.settingsRepository
             val download = settings.downloadLimitKbps.first()
             val upload = settings.uploadLimitKbps.first()
@@ -115,6 +176,7 @@ class SpeedViewModel(private val container: AppContainer) : ViewModel() {
 
     fun applyPreset(preset: SpeedPreset, startVpn: Boolean) {
         viewModelScope.launch {
+            container.networkSpeedCoordinator.clearGuardIfActive()
             val settings = container.settingsRepository
             if (preset.downloadKbps <= 0 && preset.uploadKbps <= 0) {
                 settings.setDownloadLimitKbps(0)
@@ -133,9 +195,18 @@ class SpeedViewModel(private val container: AppContainer) : ViewModel() {
 
     fun setLimits(downloadKbps: Int, uploadKbps: Int) {
         viewModelScope.launch {
+            container.networkSpeedCoordinator.clearGuardIfActive()
             val settings = container.settingsRepository
-            settings.setDownloadLimitKbps(sanitize(downloadKbps))
-            settings.setUploadLimitKbps(sanitize(uploadKbps))
+            val safeDownload = sanitize(downloadKbps)
+            val safeUpload = sanitize(uploadKbps)
+            settings.setDownloadLimitKbps(safeDownload)
+            settings.setUploadLimitKbps(safeUpload)
+            if (safeDownload <= 0 && safeUpload <= 0) {
+                // Both directions unlimited: same behaviour as the "بدون حدود" preset.
+                settings.setSpeedLimitEnabled(false)
+            } else if (!settings.speedLimitEnabled.first()) {
+                settings.setSpeedLimitEnabled(true)
+            }
         }
     }
 
@@ -156,6 +227,51 @@ class SpeedViewModel(private val container: AppContainer) : ViewModel() {
                     settings.setUploadLimitKbps(target)
                 }
             }
+        }
+    }
+
+    fun saveCurrentSpeedForNetwork() {
+        val state = _uiState.value
+        val key = state.currentNetworkKey ?: return
+        val type = state.currentNetworkType ?: return
+        val name = state.currentNetworkName.ifBlank {
+            when (type) {
+                NetworkType.WIFI -> "واي فاي"
+                NetworkType.MOBILE -> "بيانات الهاتف"
+            }
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            container.networkSpeedRuleRepository.upsertRule(
+                NetworkSpeedRule(
+                    networkKey = key,
+                    displayName = name,
+                    networkType = type,
+                    speedLimitEnabled = state.speedLimitEnabled,
+                    downloadLimitKbps = state.downloadLimitKbps,
+                    uploadLimitKbps = state.uploadLimitKbps,
+                    configuredByUser = true,
+                    updatedAt = System.currentTimeMillis(),
+                ),
+            )
+        }
+    }
+
+    fun applyNetworkRule(rule: NetworkSpeedRule, startVpnIfLimited: Boolean = false) {
+        viewModelScope.launch {
+            container.networkSpeedCoordinator.clearGuardIfActive()
+            val settings = container.settingsRepository
+            settings.setDownloadLimitKbps(rule.downloadLimitKbps)
+            settings.setUploadLimitKbps(rule.uploadLimitKbps)
+            settings.setSpeedLimitEnabled(rule.speedLimitEnabled)
+            if (startVpnIfLimited && rule.speedLimitEnabled) {
+                container.vpnController.start()
+            }
+        }
+    }
+
+    fun deleteNetworkRule(networkKey: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            container.networkSpeedRuleRepository.deleteRule(networkKey)
         }
     }
 

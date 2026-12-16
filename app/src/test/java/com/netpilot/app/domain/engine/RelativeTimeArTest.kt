@@ -37,4 +37,23 @@ class RelativeTimeArTest {
         val older = ZonedDateTime.of(2026, 9, 1, 10, 0, 0, 0, utc).toInstant().toEpochMilli()
         assertEquals("1/9/2026", RelativeTimeAr.format(older, nowMs, utc))
     }
+
+    @Test
+    fun handlesDstSpringForwardWithoutZeroOrOneDayBug() {
+        val ny = ZoneId.of("America/New_York")
+        // 2026-03-08 is spring-forward (23h day). 2026-03-07 23:50 -> 2026-03-09 00:10 is 23h20m.
+        val thenMs = ZonedDateTime.of(2026, 3, 7, 23, 50, 0, 0, ny).toInstant().toEpochMilli()
+        val curMs = ZonedDateTime.of(2026, 3, 9, 0, 10, 0, 0, ny).toInstant().toEpochMilli()
+        assertEquals("منذ 2 يوم", RelativeTimeAr.format(thenMs, curMs, ny))
+    }
+
+    @Test
+    fun handlesNegativeFutureAndLeapYearDates() {
+        assertNull(RelativeTimeAr.format(-1L, nowMs, utc))
+        assertEquals("الآن", RelativeTimeAr.format(nowMs + 60_000L, nowMs, utc))
+
+        val leapDay = ZonedDateTime.of(2024, 2, 29, 12, 0, 0, 0, utc).toInstant().toEpochMilli()
+        val nextDay = ZonedDateTime.of(2024, 3, 1, 12, 0, 0, 0, utc).toInstant().toEpochMilli()
+        assertEquals("أمس 12:00", RelativeTimeAr.format(leapDay, nextDay, utc))
+    }
 }

@@ -91,4 +91,15 @@ class FirewallEntryMergerTest {
         assertEquals("Google Play services", gms.label)
         assertEquals(10_020, gms.uid)
     }
+
+    @Test
+    fun duplicateSavedRulesForUninstalledExemptPackageEmitOnlyOnce() {
+        val dupSaved = listOf(
+            FirewallRule(packageName = "com.google.android.gms", uid = 10_020, whitelistAllowed = true),
+            FirewallRule(packageName = "com.google.android.gms", uid = 10_021, whitelistAllowed = true),
+        )
+        val entries = FirewallEntryMerger.merge(installed, dupSaved)
+        assertEquals(1, entries.count { it.packageName == "com.google.android.gms" })
+        assertEquals(10_021, entries.first { it.packageName == "com.google.android.gms" }.uid)
+    }
 }

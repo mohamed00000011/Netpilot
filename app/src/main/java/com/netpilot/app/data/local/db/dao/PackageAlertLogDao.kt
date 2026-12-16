@@ -20,4 +20,7 @@ interface PackageAlertLogDao {
 
     @Query("DELETE FROM package_alert_logs")
     suspend fun deleteAll()
+
+    @Query("SELECT COUNT(*) FROM package_alert_logs")
+    suspend fun countAll(): Int
 }

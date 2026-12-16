@@ -2,6 +2,7 @@ package com.netpilot.app.domain.engine
 
 import com.netpilot.app.domain.model.DisplayUnit
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ByteFormattersTest {
@@ -33,6 +34,9 @@ class ByteFormattersTest {
         assertEquals("1 KB/s", ByteFormatters.formatSpeed(kb))
         assertEquals("512 KB/s", ByteFormatters.formatSpeed(512 * kb))
         assertEquals("1.5 MB/s", ByteFormatters.formatSpeed(mb + mb / 2))
+        // 64 Kbps = 8000 B/s, shown with the same 1024-based unit as the live speed.
+        assertEquals("7.8 KB/s", ByteFormatters.formatSpeed(8000))
+        assertEquals("8 KB/s", ByteFormatters.formatSpeed(8192))
     }
 
     @Test
@@ -44,5 +48,14 @@ class ByteFormattersTest {
         assertEquals("5 Mbps", ByteFormatters.formatKbps(5000))
         assertEquals("20 Mbps", ByteFormatters.formatKbps(20_000))
         assertEquals("1.5 Mbps", ByteFormatters.formatKbps(1500))
+        assertEquals("بدون حدود", ByteFormatters.formatKbps(-5))
+    }
+
+    @Test
+    fun handlesNegativeAndExtremeValuesWithoutMinusZeroOrOverflow() {
+        assertEquals("0 GB", ByteFormatters.formatBytes(-1L, DisplayUnit.GB))
+        assertEquals("0 KB/s", ByteFormatters.formatSpeed(-1L))
+        assertTrue(ByteFormatters.formatBytes(Long.MIN_VALUE).endsWith("GB"))
+        assertTrue(ByteFormatters.formatSpeed(Long.MIN_VALUE).endsWith("MB/s"))
     }
 }

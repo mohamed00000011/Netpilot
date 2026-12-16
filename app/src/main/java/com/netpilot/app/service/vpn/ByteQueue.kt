@@ -3,9 +3,10 @@ package com.netpilot.app.service.vpn
 /**
  * Lightweight circular byte FIFO used by the userspace TCP forwarder.
  */
-internal class ByteQueue(initialCapacity: Int = 1024) {
+internal class ByteQueue(private val initialCapacity: Int = 1024) {
 
-    private var data = ByteArray(maxOf(initialCapacity, 16))
+    private val minCapacity = maxOf(initialCapacity, 16)
+    private var data = ByteArray(minCapacity)
     private var head = 0
     private var count = 0
 
@@ -45,12 +46,20 @@ internal class ByteQueue(initialCapacity: Int = 1024) {
         val amount = minOf(n, count)
         head = (head + amount) % data.size
         count -= amount
-        if (count == 0) head = 0
+        if (count == 0) {
+            head = 0
+            if (data.size > SHRINK_THRESHOLD) {
+                data = ByteArray(minCapacity)
+            }
+        }
     }
 
     fun clear() {
         head = 0
         count = 0
+        if (data.size > SHRINK_THRESHOLD) {
+            data = ByteArray(minCapacity)
+        }
     }
 
     private fun ensureCapacity(needed: Int) {
@@ -66,5 +75,9 @@ internal class ByteQueue(initialCapacity: Int = 1024) {
         }
         data = replacement
         head = 0
+    }
+
+    private companion object {
+        const val SHRINK_THRESHOLD = 64 * 1024
     }
 }

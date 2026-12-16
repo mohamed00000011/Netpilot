@@ -26,6 +26,7 @@ class PackageCalculatorTest {
         cycleStartDay: Int = 1,
         cycleResetAt: Long? = null,
         trackedDeltaBytes: Long = 0L,
+        trackedCycleKey: String = "",
         createdAt: Long = 0L,
         id: Long = 1L,
         isActive: Boolean = true,
@@ -38,9 +39,43 @@ class PackageCalculatorTest {
         cycleStartDay = cycleStartDay,
         cycleResetAt = cycleResetAt,
         trackedDeltaBytes = trackedDeltaBytes,
+        trackedCycleKey = trackedCycleKey,
         createdAt = createdAt,
         isActive = isActive,
     )
+
+    @Test
+    fun staleTrackedDeltaFromPreviousCycleIsNotShownAfterRenewal() {
+        val today = LocalDate.of(2026, 3, 5)
+        val now = dayStartMs(today) + 12L * 60L * 60L * 1000L
+        val previousCycleKey = PackageCalculator.cycleKey(LocalDate.of(2026, 2, 1), null)
+
+        val forecast = PackageCalculator.calculate(
+            pkg = pkg(trackedDeltaBytes = 9 * gb, trackedCycleKey = previousCycleKey),
+            nowMs = now,
+            zoneId = utc,
+        )
+
+        assertEquals(0L, forecast.usedBytes)
+        assertEquals(10 * gb, forecast.remainingBytes)
+        assertEquals(0L, forecast.dailyAvgBytesPerDay.toLong())
+        assertEquals(PackageCalculator.cycleKey(LocalDate.of(2026, 3, 1), null), forecast.cycleKey)
+    }
+
+    @Test
+    fun trackedDeltaOfTheCurrentCycleIsStillCounted() {
+        val today = LocalDate.of(2026, 3, 5)
+        val now = dayStartMs(today) + 12L * 60L * 60L * 1000L
+        val currentKey = PackageCalculator.cycleKey(LocalDate.of(2026, 3, 1), null)
+
+        val forecast = PackageCalculator.calculate(
+            pkg = pkg(trackedDeltaBytes = 2 * gb, trackedCycleKey = currentKey),
+            nowMs = now,
+            zoneId = utc,
+        )
+
+        assertEquals(2 * gb, forecast.usedBytes)
+    }
 
     @Test
     fun resolveCycleDayClampsDay31ToMonthLength() {
@@ -55,6 +90,17 @@ class PackageCalculatorTest {
         val (start, end) = PackageCalculator.currentCycle(LocalDate.of(2026, 2, 15), 31)
         assertEquals(LocalDate.of(2026, 1, 31), start)
         assertEquals(LocalDate.of(2026, 2, 28), end)
+    }
+
+    @Test
+    fun renewalDay29HandlesLeapAndNonLeapFebruary() {
+        // 2026 is not a leap year: day 29 clamps to Feb 28.
+        assertEquals(LocalDate.of(2026, 2, 28), PackageCalculator.resolveCycleDay(YearMonth.of(2026, 2), 29))
+        // 2028 is a leap year: day 29 exists.
+        assertEquals(LocalDate.of(2028, 2, 29), PackageCalculator.resolveCycleDay(YearMonth.of(2028, 2), 29))
+        val (start, end) = PackageCalculator.currentCycle(LocalDate.of(2026, 3, 1), 29)
+        assertEquals(LocalDate.of(2026, 2, 28), start)
+        assertEquals(LocalDate.of(2026, 3, 29), end)
     }
 
     @Test
@@ -202,5 +248,32 @@ class PackageCalculatorTest {
 
         val forecasts = PackageCalculator.calculateActive(listOf(active1, active2, inactive), now, utc)
         assertEquals(listOf(1L, 2L), forecasts.map { it.packageId })
+    }
+
+    @Test
+    fun resolveCycleDayClampsNonPositiveAndOversizedDays() {
+        assertEquals(LocalDate.of(2026, 2, 1), PackageCalculator.resolveCycleDay(YearMonth.of(2026, 2), 0))
+        assertEquals(LocalDate.of(2026, 2, 1), PackageCalculator.resolveCycleDay(YearMonth.of(2026, 2), -5))
+        assertEquals(LocalDate.of(2026, 2, 28), PackageCalculator.resolveCycleDay(YearMonth.of(2026, 2), 35))
+    }
+
+    @Test
+    fun handlesZeroLimitNegativeDeltaTerabyteScaleAndYearRollover() {
+        val dec31 = LocalDate.of(2026, 12, 31)
+        val (start, end) = PackageCalculator.currentCycle(dec31, 31)
+        assertEquals(LocalDate.of(2026, 12, 31), start)
+        assertEquals(LocalDate.of(2027, 1, 31), end)
+
+        val zeroLimit = pkg(limitBytes = 0L, trackedDeltaBytes = -500L, createdAt = dayStartMs(dec31))
+        val zeroForecast = PackageCalculator.calculate(zeroLimit, dayStartMs(dec31), utc)
+        assertEquals(0L, zeroForecast.usedBytes)
+        assertEquals(0L, zeroForecast.remainingBytes)
+        assertEquals(0, zeroForecast.estimatedDaysLeft)
+
+        val tenTb = 10L * 1024L * 1024L * 1024L * 1024L
+        val tbPkg = pkg(limitBytes = tenTb, trackedDeltaBytes = 1024L, createdAt = dayStartMs(dec31))
+        val tbForecast = PackageCalculator.calculate(tbPkg, dayStartMs(dec31) + 86_400_000L, utc)
+        assertEquals(tenTb - 1024L, tbForecast.remainingBytes)
+        assertEquals(Int.MAX_VALUE, tbForecast.estimatedDaysLeft)
     }
 }

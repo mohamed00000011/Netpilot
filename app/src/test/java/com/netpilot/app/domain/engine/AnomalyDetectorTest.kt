@@ -103,4 +103,63 @@ class AnomalyDetectorTest {
         )
         assertNotNull(allowed)
     }
+
+    @Test
+    fun nanOrNegativeBaselineReturnsNull() {
+        assertNull(
+            AnomalyDetector.detect(
+                packageName = "com.example.app",
+                windowBytes = 50 * mb,
+                baselineHourlyAvgBytes = Double.NaN,
+                firstSeenAt = now - 48 * hourMs,
+                lastAnomalyAlertAt = null,
+                nowMs = now,
+            ),
+        )
+        assertNull(
+            AnomalyDetector.detect(
+                packageName = "com.example.app",
+                windowBytes = 50 * mb,
+                baselineHourlyAvgBytes = -10.0,
+                firstSeenAt = now - 48 * hourMs,
+                lastAnomalyAlertAt = null,
+                nowMs = now,
+            ),
+        )
+    }
+
+    @Test
+    fun blankPackageInfiniteBaselineAndClockRollbackHandledSafely() {
+        assertNull(
+            AnomalyDetector.detect(
+                packageName = "   ",
+                windowBytes = 50 * mb,
+                baselineHourlyAvgBytes = 1.0,
+                firstSeenAt = now - 48 * hourMs,
+                lastAnomalyAlertAt = null,
+                nowMs = now,
+            ),
+        )
+        assertNull(
+            AnomalyDetector.detect(
+                packageName = "com.example.app",
+                windowBytes = 50 * mb,
+                baselineHourlyAvgBytes = Double.POSITIVE_INFINITY,
+                firstSeenAt = now - 48 * hourMs,
+                lastAnomalyAlertAt = null,
+                nowMs = now,
+            ),
+        )
+        // If wall clock rolled back so lastAnomalyAlertAt > nowMs, cooldown does not freeze alerts.
+        assertNotNull(
+            AnomalyDetector.detect(
+                packageName = "com.example.app",
+                windowBytes = 50 * mb,
+                baselineHourlyAvgBytes = 1 * mb.toDouble(),
+                firstSeenAt = now - 48 * hourMs,
+                lastAnomalyAlertAt = now + 24 * hourMs,
+                nowMs = now,
+            ),
+        )
+    }
 }

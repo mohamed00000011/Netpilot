@@ -1,11 +1,19 @@
 package com.netpilot.app.ui.monitor
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -13,42 +21,52 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.List
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Warning
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Button
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -59,7 +77,23 @@ import com.netpilot.app.R
 import com.netpilot.app.data.system.PermissionHelper
 import com.netpilot.app.domain.engine.ByteFormatters
 import com.netpilot.app.domain.engine.RelativeTimeAr
+import com.netpilot.app.domain.model.AppCategory
 import com.netpilot.app.domain.model.DisplayUnit
+import com.netpilot.app.ui.components.AnimatedProgressBar
+import com.netpilot.app.ui.components.CategoryFilterRow
+import com.netpilot.app.ui.components.EmptyState
+import com.netpilot.app.ui.components.ErrorBanner
+import com.netpilot.app.ui.components.HeaderIconButton
+import com.netpilot.app.ui.components.HeroCard
+import com.netpilot.app.ui.components.IconBadge
+import com.netpilot.app.ui.components.IconBadgeDefaults
+import com.netpilot.app.ui.components.LoadingCard
+import com.netpilot.app.ui.components.NetpilotCard
+import com.netpilot.app.ui.components.ScreenHeader
+import com.netpilot.app.ui.components.SectionHeader
+import com.netpilot.app.ui.components.TagBadge
+import com.netpilot.app.ui.theme.statusColors
+import kotlin.math.roundToInt
 
 @Composable
 fun MonitorScreen() {
@@ -93,8 +127,10 @@ fun MonitorScreen() {
         onRefresh = viewModel::onScreenResumed,
         onNetworkFilter = viewModel::setNetworkFilter,
         onRange = viewModel::setRange,
-        onUnit = viewModel::setDisplayUnit,
         onQuery = viewModel::setQuery,
+        onSortMode = viewModel::setSortMode,
+        onCategory = viewModel::setCategory,
+        onToggleBackgroundBlock = viewModel::toggleBackgroundBlock,
     )
 }
 
@@ -105,107 +141,154 @@ private fun MonitorContent(
     onRefresh: () -> Unit,
     onNetworkFilter: (MonitorNetworkFilter) -> Unit,
     onRange: (MonitorRange) -> Unit,
-    onUnit: (DisplayUnit) -> Unit,
     onQuery: (String) -> Unit,
+    onSortMode: (MonitorSortMode) -> Unit,
+    onCategory: (AppCategory?) -> Unit,
+    onToggleBackgroundBlock: (String, Int, Boolean) -> Unit,
 ) {
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(horizontal = 16.dp),
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 20.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(top = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = stringResource(R.string.monitor_title),
-                style = MaterialTheme.typography.headlineSmall,
-                fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.weight(1f),
+        item {
+            val refreshRotation = remember { Animatable(0f) }
+            LaunchedEffect(state.isLoading) {
+                if (state.isLoading) {
+                    refreshRotation.snapTo(0f)
+                    refreshRotation.animateTo(360f, tween(durationMillis = 800))
+                }
+            }
+            ScreenHeader(
+                title = stringResource(R.string.monitor_title),
+                icon = Icons.AutoMirrored.Filled.List,
+                action = {
+                    HeaderIconButton(
+                        imageVector = Icons.Filled.Refresh,
+                        contentDescription = stringResource(R.string.monitor_refresh),
+                        onClick = onRefresh,
+                        iconModifier = Modifier.rotate(refreshRotation.value),
+                    )
+                },
             )
-            IconButton(onClick = onRefresh) {
-                Icon(
-                    imageVector = Icons.Filled.Refresh,
-                    contentDescription = stringResource(R.string.monitor_refresh),
+        }
+
+        item {
+            AnimatedVisibility(visible = !state.hasUsageAccess) {
+                PermissionCard(onGrant = onGrantPermission)
+            }
+        }
+
+        item { SummaryCard(state) }
+
+        item {
+            FiltersCard(
+                state = state,
+                onNetworkFilter = onNetworkFilter,
+                onRange = onRange,
+                onQuery = onQuery,
+            )
+        }
+
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                FilterChip(
+                    selected = state.sortMode == MonitorSortMode.TOTAL_USAGE,
+                    onClick = { onSortMode(MonitorSortMode.TOTAL_USAGE) },
+                    label = { Text(stringResource(R.string.monitor_mode_total)) },
+                )
+                FilterChip(
+                    selected = state.sortMode == MonitorSortMode.BACKGROUND_DRAINERS,
+                    onClick = { onSortMode(MonitorSortMode.BACKGROUND_DRAINERS) },
+                    label = { Text(stringResource(R.string.monitor_mode_drainers)) },
                 )
             }
         }
 
-        if (!state.hasUsageAccess) {
-            PermissionCard(onGrant = onGrantPermission)
-            Spacer(Modifier.height(12.dp))
+        item {
+            CategoryFilterRow(
+                selected = state.selectedCategory,
+                onSelect = onCategory,
+            )
         }
 
-        SummaryCard(state)
-        Spacer(Modifier.height(12.dp))
+        item {
+            SectionHeader(
+                title = stringResource(
+                    if (state.sortMode == MonitorSortMode.BACKGROUND_DRAINERS) {
+                        R.string.monitor_mode_drainers
+                    } else {
+                        R.string.monitor_list_title
+                    },
+                ),
+                icon = Icons.AutoMirrored.Filled.List,
+            )
+        }
 
-        NetworkFilterRow(state.networkFilter, onNetworkFilter)
-        RangeRow(state.range, onRange)
-        UnitRow(state.displayUnit, onUnit)
+        item {
+            AnimatedVisibility(visible = state.loadError) {
+                ErrorBanner(
+                    message = stringResource(R.string.common_load_error),
+                    onRetry = onRefresh,
+                )
+            }
+        }
 
-        OutlinedTextField(
-            value = state.query,
-            onValueChange = onQuery,
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(top = 4.dp),
-            placeholder = { Text(stringResource(R.string.monitor_search_hint)) },
-            leadingIcon = {
-                Icon(imageVector = Icons.Filled.Search, contentDescription = null)
-            },
-            singleLine = true,
-            shape = RoundedCornerShape(14.dp),
-        )
+        when {
+            state.isLoading && state.items.isEmpty() -> {
+                item { LoadingCard(text = stringResource(R.string.monitor_loading)) }
+            }
 
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f)
-                .padding(top = 8.dp),
-        ) {
-            when {
-                state.isLoading && state.items.isEmpty() -> {
-                    Column(
-                        modifier = Modifier.fillMaxSize(),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center,
-                    ) {
-                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth(0.5f))
-                        Spacer(Modifier.height(12.dp))
-                        Text(
-                            text = stringResource(R.string.monitor_loading),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
-
-                state.items.isEmpty() -> {
-                    Column(
-                        modifier = Modifier.fillMaxSize(),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center,
-                    ) {
-                        Text(
-                            text = stringResource(R.string.monitor_empty),
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
-
-                else -> {
-                    LazyColumn(modifier = Modifier.fillMaxSize()) {
-                        items(state.items, key = { it.key }) { row ->
-                            AppUsageRow(row = row, unit = state.displayUnit)
-                            HorizontalDivider(
-                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f),
+            state.sortMode == MonitorSortMode.BACKGROUND_DRAINERS -> {
+                if (state.drainers.isEmpty()) {
+                    item {
+                        NetpilotCard {
+                            EmptyState(
+                                text = stringResource(R.string.monitor_drainers_empty),
+                                icon = Icons.Filled.Info,
+                                modifier = Modifier.padding(vertical = 16.dp),
                             )
                         }
-                        item { Spacer(Modifier.height(12.dp)) }
                     }
+                } else {
+                    items(
+                        items = state.drainers,
+                        key = { "drainer_${it.packageName}" },
+                        contentType = { "drainer" },
+                    ) { row ->
+                        BackgroundDrainerRow(
+                            row = row,
+                            unit = state.displayUnit,
+                            onToggleBlock = {
+                                onToggleBackgroundBlock(row.packageName, row.uid, row.isSystemApp)
+                            },
+                        )
+                    }
+                }
+            }
+
+            state.items.isEmpty() -> {
+                item {
+                    NetpilotCard {
+                        EmptyState(
+                            text = stringResource(R.string.monitor_empty),
+                            icon = Icons.Filled.Info,
+                            modifier = Modifier.padding(vertical = 16.dp),
+                        )
+                    }
+                }
+            }
+
+            else -> {
+                items(
+                    items = state.items,
+                    key = { it.key },
+                    contentType = { "usage" },
+                ) { row ->
+                    AppUsageRow(row = row, unit = state.displayUnit, nowMs = state.nowMs)
                 }
             }
         }
@@ -214,21 +297,13 @@ private fun MonitorContent(
 
 @Composable
 private fun PermissionCard(onGrant: () -> Unit) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.secondaryContainer,
-        ),
-        shape = RoundedCornerShape(16.dp),
-    ) {
-        Row(
-            modifier = Modifier.padding(start = 16.dp, end = 8.dp, top = 14.dp, bottom = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Icon(
+    val colors = statusColors
+    NetpilotCard(containerColor = colors.warningContainer) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconBadge(
                 imageVector = Icons.Filled.Lock,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                containerColor = colors.warning.copy(alpha = 0.18f),
+                contentColor = colors.onWarningContainer,
             )
             Spacer(Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
@@ -236,85 +311,113 @@ private fun PermissionCard(onGrant: () -> Unit) {
                     text = stringResource(R.string.monitor_permission_title),
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
+                    color = colors.onWarningContainer,
                 )
                 Text(
                     text = stringResource(R.string.monitor_permission_body),
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f),
+                    color = colors.onWarningContainer.copy(alpha = 0.85f),
                     modifier = Modifier.padding(top = 2.dp),
                 )
             }
-            TextButton(onClick = onGrant) {
-                Text(stringResource(R.string.monitor_grant_permission))
-            }
+        }
+        Spacer(Modifier.height(10.dp))
+        Button(onClick = onGrant) {
+            Icon(
+                imageVector = Icons.Filled.Lock,
+                contentDescription = null,
+                modifier = Modifier.size(16.dp),
+            )
+            Spacer(Modifier.width(6.dp))
+            Text(stringResource(R.string.monitor_grant_permission))
         }
     }
 }
 
 @Composable
 private fun SummaryCard(state: MonitorUiState) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(18.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.primaryContainer,
-        ),
-    ) {
-        Column(modifier = Modifier.padding(16.dp)) {
+    HeroCard {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconBadge(
+                resId = R.drawable.ic_download,
+                containerColor = Color.White.copy(alpha = 0.14f),
+                contentColor = Color.White.copy(alpha = 0.85f),
+                size = IconBadgeDefaults.HeroSize,
+                iconSize = IconBadgeDefaults.HeroIconSize,
+            )
+            Spacer(Modifier.width(10.dp))
             Text(
                 text = stringResource(R.string.monitor_speed_now),
                 style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f),
+                color = Color.White.copy(alpha = 0.90f),
             )
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 4.dp),
-                verticalAlignment = Alignment.Bottom,
-            ) {
-                SpeedValue(
-                    label = stringResource(R.string.monitor_download),
-                    value = ByteFormatters.formatSpeed(state.speedRxBytesPerSec),
-                    modifier = Modifier.weight(1f),
-                )
-                SpeedValue(
-                    label = stringResource(R.string.monitor_upload),
-                    value = ByteFormatters.formatSpeed(state.speedTxBytesPerSec),
-                    modifier = Modifier.weight(1f),
-                )
-            }
-
-            HorizontalDivider(
-                modifier = Modifier.padding(vertical = 12.dp),
-                color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.15f),
+        }
+        Spacer(Modifier.height(10.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.Bottom,
+        ) {
+            SpeedValue(
+                label = stringResource(R.string.monitor_download),
+                value = ByteFormatters.formatSpeed(state.speedRxBytesPerSec),
+                modifier = Modifier.weight(1f),
             )
+            SpeedValue(
+                label = stringResource(R.string.monitor_upload),
+                value = ByteFormatters.formatSpeed(state.speedTxBytesPerSec),
+                modifier = Modifier.weight(1f),
+            )
+        }
 
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = stringResource(R.string.monitor_period_total),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f),
+        HorizontalDivider(
+            modifier = Modifier.padding(vertical = 14.dp),
+            color = Color.White.copy(alpha = 0.15f),
+        )
+
+        Text(
+            text = stringResource(R.string.monitor_period_total),
+            style = MaterialTheme.typography.labelMedium,
+            color = Color.White.copy(alpha = 0.90f),
+        )
+        Spacer(Modifier.height(4.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = ByteFormatters.formatBytes(state.totalBytes, state.displayUnit),
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.Bold,
+                color = Color.White,
+                modifier = Modifier.weight(1f),
+            )
+            Column(horizontalAlignment = Alignment.End) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_download),
+                        contentDescription = null,
+                        tint = Color.White.copy(alpha = 0.85f),
+                        modifier = Modifier.size(14.dp),
                     )
+                    Spacer(Modifier.width(4.dp))
                     Text(
-                        text = ByteFormatters.formatBytes(state.totalBytes, state.displayUnit),
-                        style = MaterialTheme.typography.headlineSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        text = ByteFormatters.formatBytes(state.totalRxBytes, state.displayUnit),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color.White,
                     )
                 }
-                Column(horizontalAlignment = Alignment.End) {
-                    Text(
-                        text = "${stringResource(R.string.monitor_download)}: " +
-                            ByteFormatters.formatBytes(state.totalRxBytes, state.displayUnit),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_upload),
+                        contentDescription = null,
+                        tint = Color.White.copy(alpha = 0.85f),
+                        modifier = Modifier.size(14.dp),
                     )
+                    Spacer(Modifier.width(4.dp))
                     Text(
-                        text = "${stringResource(R.string.monitor_upload)}: " +
-                            ByteFormatters.formatBytes(state.totalTxBytes, state.displayUnit),
+                        text = ByteFormatters.formatBytes(state.totalTxBytes, state.displayUnit),
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        color = Color.White,
                     )
                 }
             }
@@ -328,15 +431,87 @@ private fun SpeedValue(label: String, value: String, modifier: Modifier = Modifi
         Text(
             text = label,
             style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.75f),
+            color = Color.White.copy(alpha = 0.90f),
         )
         Text(
             text = value,
             style = MaterialTheme.typography.titleLarge,
             fontWeight = FontWeight.SemiBold,
-            color = MaterialTheme.colorScheme.onPrimaryContainer,
+            color = Color.White,
         )
     }
+}
+
+@Composable
+private fun FiltersCard(
+    state: MonitorUiState,
+    onNetworkFilter: (MonitorNetworkFilter) -> Unit,
+    onRange: (MonitorRange) -> Unit,
+    onQuery: (String) -> Unit,
+) {
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    val expandedStateText = stringResource(
+        if (expanded) R.string.firewall_state_enabled else R.string.firewall_state_disabled,
+    )
+    NetpilotCard {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .defaultMinSize(minHeight = 48.dp)
+                .semantics { stateDescription = expandedStateText }
+                .clickable { expanded = !expanded },
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            IconBadge(
+                imageVector = Icons.Filled.Search,
+                size = IconBadgeDefaults.SectionSize,
+                iconSize = IconBadgeDefaults.SectionIconSize,
+            )
+            Spacer(Modifier.width(10.dp))
+            Text(
+                text = stringResource(R.string.monitor_filters_title),
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f),
+            )
+            Icon(
+                imageVector = if (expanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        AnimatedVisibility(visible = expanded) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Spacer(Modifier.height(10.dp))
+                OutlinedTextField(
+                    value = state.query,
+                    onValueChange = onQuery,
+                    modifier = Modifier.fillMaxWidth(),
+                    placeholder = { Text(stringResource(R.string.monitor_search_hint)) },
+                    leadingIcon = {
+                        Icon(imageVector = Icons.Filled.Search, contentDescription = null)
+                    },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                )
+                Spacer(Modifier.height(4.dp))
+                FilterLabel(stringResource(R.string.monitor_network_label))
+                NetworkFilterRow(state.networkFilter, onNetworkFilter)
+                FilterLabel(stringResource(R.string.monitor_range_label))
+                RangeRow(state.range, onRange)
+            }
+        }
+    }
+}
+
+@Composable
+private fun FilterLabel(text: String) {
+    Text(
+        text = text,
+        style = MaterialTheme.typography.labelMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(top = 6.dp, bottom = 4.dp),
+    )
 }
 
 @Composable
@@ -345,16 +520,27 @@ private fun NetworkFilterRow(
     onSelect: (MonitorNetworkFilter) -> Unit,
 ) {
     val options = listOf(
-        MonitorNetworkFilter.ALL to stringResource(R.string.monitor_network_all),
-        MonitorNetworkFilter.WIFI to stringResource(R.string.monitor_network_wifi),
-        MonitorNetworkFilter.MOBILE to stringResource(R.string.monitor_network_mobile),
+        Triple(MonitorNetworkFilter.ALL, stringResource(R.string.monitor_network_all), null),
+        Triple(MonitorNetworkFilter.WIFI, stringResource(R.string.monitor_network_wifi), R.drawable.ic_wifi),
+        Triple(MonitorNetworkFilter.MOBILE, stringResource(R.string.monitor_network_mobile), R.drawable.ic_mobile),
     )
     ChipRow {
-        options.forEach { (option, label) ->
+        options.forEach { (option, label, iconRes) ->
             FilterChip(
                 selected = selected == option,
                 onClick = { onSelect(option) },
                 label = { Text(label) },
+                leadingIcon = if (iconRes != null) {
+                    {
+                        Icon(
+                            painter = painterResource(iconRes),
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                } else {
+                    null
+                },
             )
         }
     }
@@ -381,37 +567,6 @@ private fun RangeRow(selected: MonitorRange, onSelect: (MonitorRange) -> Unit) {
 }
 
 @Composable
-private fun UnitRow(selected: DisplayUnit, onSelect: (DisplayUnit) -> Unit) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .horizontalScroll(rememberScrollState()),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(
-            text = stringResource(R.string.monitor_unit_label),
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(end = 8.dp),
-        )
-        val options = listOf(
-            DisplayUnit.AUTO to stringResource(R.string.monitor_unit_auto),
-            DisplayUnit.KB to "KB",
-            DisplayUnit.MB to "MB",
-            DisplayUnit.GB to "GB",
-        )
-        options.forEach { (option, label) ->
-            FilterChip(
-                selected = selected == option,
-                onClick = { onSelect(option) },
-                label = { Text(label) },
-                modifier = Modifier.padding(end = 4.dp),
-            )
-        }
-    }
-}
-
-@Composable
 private fun ChipRow(content: @Composable () -> Unit) {
     Row(
         modifier = Modifier
@@ -423,42 +578,41 @@ private fun ChipRow(content: @Composable () -> Unit) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun AppUsageRow(row: MonitorAppRow, unit: DisplayUnit) {
-    val lastConnected = RelativeTimeAr.format(row.lastConnectedAt, System.currentTimeMillis())
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 12.dp),
+private fun AppUsageRow(row: MonitorAppRow, unit: DisplayUnit, nowMs: Long) {
+    val lastConnected = remember(row.lastConnectedAt, nowMs) {
+        RelativeTimeAr.format(row.lastConnectedAt, nowMs)
+    }
+    val colors = statusColors
+    val backgroundHigh = row.backgroundBytes > row.foregroundBytes && row.backgroundBytes > 0L
+    NetpilotCard(
+        modifier = Modifier.animateContentSize(),
+        contentPadding = PaddingValues(14.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            AppIcon(row)
+            AppIcon(icon = row.icon, label = row.label)
             Spacer(Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
                     Text(
                         text = row.label,
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Medium,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false),
                     )
                     if (row.isSystemApp) {
-                        Spacer(Modifier.width(6.dp))
-                        Badge(
-                            text = stringResource(R.string.monitor_badge_system),
-                            container = MaterialTheme.colorScheme.surfaceVariant,
-                            content = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                        TagBadge(text = stringResource(R.string.monitor_badge_system))
+                    }
+                    if (row.isCloned) {
+                        TagBadge(text = stringResource(R.string.monitor_badge_cloned))
                     }
                     if (row.isDeleted) {
-                        Spacer(Modifier.width(6.dp))
-                        Badge(
-                            text = stringResource(R.string.monitor_badge_deleted),
-                            container = MaterialTheme.colorScheme.surfaceVariant,
-                            content = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                        TagBadge(text = stringResource(R.string.monitor_badge_deleted))
                     }
                 }
                 if (row.hasAnomaly) {
@@ -469,14 +623,14 @@ private fun AppUsageRow(row: MonitorAppRow, unit: DisplayUnit) {
                         Icon(
                             imageVector = Icons.Filled.Warning,
                             contentDescription = null,
-                            tint = MaterialTheme.colorScheme.error,
+                            tint = colors.warning,
                             modifier = Modifier.size(14.dp),
                         )
                         Spacer(Modifier.width(4.dp))
                         Text(
                             text = stringResource(R.string.monitor_badge_anomaly),
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.error,
+                            color = colors.warning,
                         )
                     }
                 }
@@ -485,42 +639,137 @@ private fun AppUsageRow(row: MonitorAppRow, unit: DisplayUnit) {
             Text(
                 text = ByteFormatters.formatBytes(row.totalBytes, unit),
                 style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold,
+                fontWeight = FontWeight.Bold,
             )
         }
 
-        Spacer(Modifier.height(8.dp))
-        LinearProgressIndicator(
-            progress = { row.progress.coerceIn(0f, 1f) },
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(6.dp)
-                .clip(RoundedCornerShape(3.dp)),
-            color = MaterialTheme.colorScheme.primary,
-            trackColor = MaterialTheme.colorScheme.surfaceVariant,
+        Spacer(Modifier.height(10.dp))
+        AnimatedProgressBar(
+            progress = row.progress,
+            height = 7.dp,
+            color = if (row.hasAnomaly) colors.warning else MaterialTheme.colorScheme.primary,
         )
 
-        Row(
+        FlowRow(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(top = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
+                .padding(top = 8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             Text(
                 text = "${stringResource(R.string.monitor_foreground)}: " +
-                    ByteFormatters.formatBytes(row.foregroundBytes, unit) +
-                    "  •  ${stringResource(R.string.monitor_background)}: " +
-                    ByteFormatters.formatBytes(row.backgroundBytes, unit),
+                    ByteFormatters.formatBytes(row.foregroundBytes, unit),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.weight(1f),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            if (lastConnected != null) {
-                Spacer(Modifier.width(8.dp))
+            Text(
+                text = "${stringResource(R.string.monitor_background)}: " +
+                    ByteFormatters.formatBytes(row.backgroundBytes, unit),
+                style = MaterialTheme.typography.bodySmall,
+                color = if (backgroundHigh) colors.warning else MaterialTheme.colorScheme.onSurfaceVariant,
+                fontWeight = if (backgroundHigh) FontWeight.SemiBold else FontWeight.Normal,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (lastConnected != null) {
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = lastConnected,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun BackgroundDrainerRow(
+    row: MonitorDrainerRow,
+    unit: DisplayUnit,
+    onToggleBlock: () -> Unit,
+) {
+    val colors = statusColors
+    val percentInt = row.backgroundPercent.roundToInt().coerceIn(0, 100)
+    NetpilotCard {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            AppIcon(icon = row.icon, label = row.label)
+            Spacer(Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = lastConnected,
+                    text = row.label,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.padding(top = 2.dp),
+                ) {
+                    if (row.isSystemApp) {
+                        TagBadge(
+                            text = stringResource(R.string.monitor_badge_system),
+                            containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                            contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    if (row.isCloned) {
+                        TagBadge(text = stringResource(R.string.monitor_badge_cloned))
+                    }
+                    Text(
+                        text = stringResource(R.string.monitor_drainer_percent, percentInt),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (percentInt >= 50) colors.warning else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = ByteFormatters.formatBytes(row.backgroundBytes, unit),
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.Bold,
+                color = colors.warning,
+            )
+        }
+
+        Spacer(Modifier.height(10.dp))
+        AnimatedProgressBar(
+            progress = (row.backgroundPercent / 100.0).coerceIn(0.0, 1.0).toFloat(),
+            height = 7.dp,
+            color = colors.warning,
+        )
+
+        Spacer(Modifier.height(10.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.End,
+        ) {
+            if (row.blockableInFirewall) {
+                if (row.isBlockedInBackground) {
+                    OutlinedButton(onClick = onToggleBlock) {
+                        Text(stringResource(R.string.monitor_drainer_allow))
+                    }
+                } else {
+                    FilledTonalButton(onClick = onToggleBlock) {
+                        Text(stringResource(R.string.monitor_drainer_block))
+                    }
+                }
+            } else {
+                Text(
+                    text = stringResource(
+                        when {
+                            row.isDeleted -> R.string.monitor_badge_deleted
+                            row.isCloned -> R.string.monitor_badge_cloned
+                            else -> R.string.monitor_drainer_system_exempt
+                        },
+                    ),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -530,44 +779,31 @@ private fun AppUsageRow(row: MonitorAppRow, unit: DisplayUnit) {
 }
 
 @Composable
-private fun AppIcon(row: MonitorAppRow) {
-    val shape = RoundedCornerShape(10.dp)
-    if (row.icon != null) {
+private fun AppIcon(icon: androidx.compose.ui.graphics.ImageBitmap?, label: String) {
+    val shape = RoundedCornerShape(IconBadgeDefaults.AppIconCorner)
+    val size = IconBadgeDefaults.AppIconSize
+    if (icon != null) {
         Image(
-            bitmap = row.icon,
+            bitmap = icon,
             contentDescription = null,
             modifier = Modifier
-                .size(40.dp)
+                .size(size)
                 .clip(shape),
         )
     } else {
         Box(
             modifier = Modifier
-                .size(40.dp)
+                .size(size)
                 .clip(shape)
-                .background(MaterialTheme.colorScheme.surfaceVariant),
+                .background(MaterialTheme.colorScheme.surfaceVariant)
+                .clearAndSetSemantics {},
             contentAlignment = Alignment.Center,
         ) {
             Text(
-                text = row.label.take(1),
+                text = label.take(1),
                 style = MaterialTheme.typography.titleMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
-    }
-}
-
-@Composable
-private fun Badge(text: String, container: Color, content: Color) {
-    Surface(
-        color = container,
-        contentColor = content,
-        shape = RoundedCornerShape(6.dp),
-    ) {
-        Text(
-            text = text,
-            style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
-            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-        )
     }
 }

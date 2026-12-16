@@ -1,16 +1,31 @@
 package com.netpilot.app.ui.dashboard
 
+import android.Manifest
 import android.app.Activity
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.net.Uri
 import android.net.VpnService
+import android.os.Build
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -19,33 +34,48 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.filled.List
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.ShoppingCart
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -55,9 +85,30 @@ import com.netpilot.app.NetpilotApp
 import com.netpilot.app.R
 import com.netpilot.app.data.system.PermissionHelper
 import com.netpilot.app.domain.engine.ByteFormatters
+import com.netpilot.app.domain.engine.QuickSetupPlanner
+import com.netpilot.app.domain.engine.QuickSetupStep
 import com.netpilot.app.domain.model.DisplayUnit
 import com.netpilot.app.domain.model.NetworkType
+import com.netpilot.app.domain.model.UpdateInfo
 import com.netpilot.app.service.vpn.VpnStopReason
+import com.netpilot.app.ui.components.AnimatedProgressBar
+import com.netpilot.app.ui.components.EmptyState
+import com.netpilot.app.ui.components.ErrorBanner
+import com.netpilot.app.ui.components.HeaderIconButton
+import com.netpilot.app.ui.components.HeroCard
+import com.netpilot.app.ui.components.IconBadge
+import com.netpilot.app.ui.components.IconBadgeDefaults
+import com.netpilot.app.ui.components.LoadingCard
+import com.netpilot.app.ui.components.NetpilotCard
+import com.netpilot.app.ui.components.ScreenHeader
+import com.netpilot.app.ui.components.SectionHeader
+import com.netpilot.app.ui.components.TagBadge
+import com.netpilot.app.ui.theme.HeroStopContainer
+import com.netpilot.app.ui.theme.HeroStopContent
+import com.netpilot.app.ui.theme.HeroSuccessText
+import com.netpilot.app.ui.theme.HeroWarningText
+import com.netpilot.app.ui.theme.NavyDeep
+import com.netpilot.app.ui.theme.statusColors
 import kotlin.math.roundToInt
 
 @Composable
@@ -75,11 +126,86 @@ fun DashboardScreen(
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val lifecycleOwner = LocalLifecycleOwner.current
 
+    var setupRunning by rememberSaveable { mutableStateOf(false) }
+    var setupAttempted by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
+    var setupTick by rememberSaveable { mutableStateOf(0) }
+
     val vpnPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult(),
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
             viewModel.startVpn()
+        }
+        viewModel.refreshPermissions()
+        setupTick++
+    }
+
+    val notificationSetupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) {
+        viewModel.refreshPermissions()
+        setupTick++
+    }
+
+    val batterySetupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult(),
+    ) {
+        viewModel.refreshPermissions()
+        setupTick++
+    }
+
+    LaunchedEffect(setupRunning, setupTick) {
+        if (!setupRunning) return@LaunchedEffect
+        val permissions = viewModel.uiState.value.setupPermission
+        val next = QuickSetupPlanner.missingSteps(permissions)
+            .firstOrNull { it.name !in setupAttempted }
+        if (next == null) {
+            setupRunning = false
+            return@LaunchedEffect
+        }
+        setupAttempted = ArrayList(setupAttempted).apply { add(next.name) }
+        when (next) {
+            QuickSetupStep.NOTIFICATIONS -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    notificationSetupLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                } else {
+                    setupTick++
+                }
+            }
+            QuickSetupStep.BATTERY_OPTIMIZATION -> {
+                val intent = Intent(
+                    Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    Uri.parse("package:${context.packageName}"),
+                )
+                try {
+                    batterySetupLauncher.launch(intent)
+                } catch (_: RuntimeException) {
+                    try {
+                        batterySetupLauncher.launch(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                    } catch (_: RuntimeException) {
+                        viewModel.refreshPermissions()
+                        setupTick++
+                    }
+                }
+            }
+            QuickSetupStep.VPN_PERMISSION -> {
+                val prepareIntent = try {
+                    VpnService.prepare(context)
+                } catch (_: RuntimeException) {
+                    null
+                }
+                if (prepareIntent != null) {
+                    vpnPermissionLauncher.launch(prepareIntent)
+                } else {
+                    viewModel.startVpn()
+                    viewModel.refreshPermissions()
+                    setupTick++
+                }
+            }
+            QuickSetupStep.USAGE_ACCESS -> {
+                PermissionHelper.openUsageAccessSettings(context)
+                setupRunning = false
+            }
         }
     }
 
@@ -101,6 +227,11 @@ fun DashboardScreen(
 
     DashboardContent(
         state = state,
+        setupRunning = setupRunning,
+        onQuickSetup = {
+            setupAttempted = arrayListOf()
+            setupRunning = true
+        },
         onOpenSettings = onOpenSettings,
         onOpenMonitor = onOpenMonitor,
         onOpenSpeed = onOpenSpeed,
@@ -122,171 +253,465 @@ fun DashboardScreen(
             }
         },
         onGrantUsageAccess = { PermissionHelper.openUsageAccessSettings(context) },
+        onUpdateApp = viewModel::downloadAndInstallUpdate,
+        onDismissUpdate = viewModel::dismissUpdateBanner,
     )
 }
 
 @Composable
 private fun DashboardContent(
     state: DashboardUiState,
+    setupRunning: Boolean,
+    onQuickSetup: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenMonitor: () -> Unit,
     onOpenSpeed: () -> Unit,
     onOpenPackages: () -> Unit,
     onToggleVpn: () -> Unit,
     onGrantUsageAccess: () -> Unit,
+    onUpdateApp: () -> Unit,
+    onDismissUpdate: () -> Unit,
 ) {
     LazyColumn(
         modifier = Modifier
-            .fillMaxSize()
-            .padding(horizontal = 16.dp),
+            .fillMaxSize(),
+        contentPadding = PaddingValues(
+            start = 16.dp,
+            end = 16.dp,
+            top = 8.dp,
+            bottom = 20.dp,
+        ),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = stringResource(R.string.app_name),
-                    style = MaterialTheme.typography.headlineSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.weight(1f),
-                )
-                IconButton(onClick = onOpenSettings) {
-                    Icon(
+            ScreenHeader(
+                title = stringResource(R.string.app_name),
+                iconRes = R.drawable.ic_shield,
+                action = {
+                    HeaderIconButton(
                         imageVector = Icons.Filled.Settings,
                         contentDescription = stringResource(R.string.dashboard_settings),
+                        onClick = onOpenSettings,
+                    )
+                },
+            )
+        }
+        item {
+            AnimatedVisibility(visible = state.availableUpdate != null) {
+                val info = state.availableUpdate
+                if (info != null) {
+                    UpdateBanner(
+                        info = info,
+                        downloading = state.updateDownloading,
+                        progress = state.updateProgress,
+                        error = state.updateError,
+                        permissionNeeded = state.updatePermissionNeeded,
+                        onUpdate = onUpdateApp,
+                        onDismiss = onDismissUpdate,
                     )
                 }
             }
         }
-        item { StatusCard(state = state, onToggleVpn = onToggleVpn) }
-        item { SpeedLimitCard(state = state, onEdit = onOpenSpeed) }
-        item { PackagesCard(state = state, onAddPackage = onOpenPackages) }
         item {
-            if (state.hasUsageAccess) {
-                TopAppsCard(
-                    state = state,
-                    onOpenMonitor = onOpenMonitor,
+            val missingSteps = QuickSetupPlanner.missingSteps(state.setupPermission)
+            AnimatedVisibility(visible = missingSteps.isNotEmpty()) {
+                QuickSetupCard(running = setupRunning, onQuickSetup = onQuickSetup)
+            }
+        }
+        item { StatusCard(state = state, onToggleVpn = onToggleVpn) }
+        item {
+            SummaryRow(
+                state = state,
+                onOpenSpeed = onOpenSpeed,
+                onOpenPackages = onOpenPackages,
+            )
+        }
+        item {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                AnimatedVisibility(visible = state.hasUsageAccess) {
+                    if (state.isLoading && state.topApps.isEmpty()) {
+                        LoadingCard(text = stringResource(R.string.dashboard_loading))
+                    } else {
+                        TopAppsCard(
+                            state = state,
+                            onOpenMonitor = onOpenMonitor,
+                        )
+                    }
+                }
+                AnimatedVisibility(visible = !state.hasUsageAccess) {
+                    UsagePermissionCard(
+                        onOpenMonitor = onOpenMonitor,
+                        onGrant = onGrantUsageAccess,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun QuickSetupCard(
+    running: Boolean,
+    onQuickSetup: () -> Unit,
+) {
+    val colors = statusColors
+    NetpilotCard(containerColor = colors.warningContainer) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconBadge(
+                imageVector = Icons.Filled.Lock,
+                containerColor = colors.warning.copy(alpha = 0.18f),
+                contentColor = colors.onWarningContainer,
+            )
+            Spacer(Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = stringResource(R.string.dashboard_quick_setup_title),
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.onWarningContainer,
                 )
-            } else {
-                UsagePermissionCard(
-                    onOpenMonitor = onOpenMonitor,
-                    onGrant = onGrantUsageAccess,
+                Text(
+                    text = stringResource(R.string.dashboard_quick_setup_body),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.onWarningContainer.copy(alpha = 0.85f),
+                    modifier = Modifier.padding(top = 2.dp),
                 )
             }
         }
-        item { Spacer(Modifier.height(12.dp)) }
+        Spacer(Modifier.height(10.dp))
+        Button(onClick = onQuickSetup, enabled = !running) {
+            Icon(
+                imageVector = Icons.Filled.Check,
+                contentDescription = null,
+                modifier = Modifier.size(16.dp),
+            )
+            Spacer(Modifier.width(6.dp))
+            Text(stringResource(R.string.dashboard_quick_setup_button))
+        }
+    }
+}
+
+@Composable
+private fun UpdateBanner(
+    info: UpdateInfo,
+    downloading: Boolean,
+    progress: Float,
+    error: Boolean,
+    permissionNeeded: Boolean,
+    onUpdate: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    NetpilotCard(
+        modifier = Modifier.animateContentSize(),
+        containerColor = MaterialTheme.colorScheme.primaryContainer,
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconBadge(
+                imageVector = Icons.Filled.Refresh,
+                containerColor = MaterialTheme.colorScheme.primary,
+                contentColor = MaterialTheme.colorScheme.onPrimary,
+            )
+            Spacer(Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = stringResource(R.string.dashboard_update_available, info.versionName),
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                )
+                if (!downloading && !error && !permissionNeeded && info.releaseNotes.isNotBlank()) {
+                    Text(
+                        text = info.releaseNotes,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            if (!downloading) {
+                IconButton(onClick = onDismiss) {
+                    Icon(
+                        imageVector = Icons.Filled.Close,
+                        contentDescription = stringResource(R.string.dashboard_update_later),
+                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                    )
+                }
+            }
+        }
+        if (downloading) {
+            Spacer(Modifier.height(10.dp))
+            AnimatedProgressBar(
+                progress = progress,
+                color = MaterialTheme.colorScheme.primary,
+                trackColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.6f),
+            )
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = stringResource(
+                    R.string.dashboard_update_downloading,
+                    (progress.coerceIn(0f, 1f) * 100f).roundToInt(),
+                ),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onPrimaryContainer,
+            )
+        } else {
+            if (error) {
+                Spacer(Modifier.height(6.dp))
+                ErrorBanner(message = stringResource(R.string.dashboard_update_error))
+            } else if (permissionNeeded) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = stringResource(R.string.dashboard_update_permission),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Button(onClick = onUpdate) {
+                    Icon(
+                        imageVector = Icons.Filled.Refresh,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(stringResource(R.string.dashboard_update_now))
+                }
+                TextButton(onClick = onDismiss) {
+                    Text(stringResource(R.string.dashboard_update_later))
+                }
+            }
+        }
     }
 }
 
 @Composable
 private fun StatusCard(state: DashboardUiState, onToggleVpn: () -> Unit) {
     val running = state.vpnRunning
-    val contentColor = if (running) {
-        MaterialTheme.colorScheme.onPrimaryContainer
-    } else {
-        MaterialTheme.colorScheme.onSurface
-    }
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(18.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = if (running) {
-                MaterialTheme.colorScheme.primaryContainer
-            } else {
-                MaterialTheme.colorScheme.surfaceVariant
-            },
-        ),
-    ) {
-        Column(modifier = Modifier.padding(16.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(modifier = Modifier.weight(1f)) {
+    val buttonContainer by animateColorAsState(
+        targetValue = if (running) HeroStopContainer else Color.White,
+        animationSpec = tween(350),
+        label = "vpnButtonContainer",
+    )
+    val buttonContent by animateColorAsState(
+        targetValue = if (running) HeroStopContent else NavyDeep,
+        animationSpec = tween(350),
+        label = "vpnButtonContent",
+    )
+
+    HeroCard {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconBadge(
+                resId = R.drawable.ic_shield,
+                containerColor = Color.White.copy(alpha = 0.14f),
+                contentColor = if (running) HeroSuccessText else Color.White.copy(alpha = 0.85f),
+                size = IconBadgeDefaults.HeroSize,
+                iconSize = IconBadgeDefaults.HeroIconSize,
+            )
+            Spacer(Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    val networkIcon = when (state.networkType) {
+                        NetworkType.WIFI -> R.drawable.ic_wifi
+                        NetworkType.MOBILE -> R.drawable.ic_mobile
+                        null -> null
+                    }
+                    if (networkIcon != null) {
+                        Icon(
+                            painter = painterResource(networkIcon),
+                            contentDescription = null,
+                            tint = Color.White.copy(alpha = 0.85f),
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                    }
                     Text(
                         text = networkLabel(state),
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
-                        color = contentColor,
+                        color = Color.White,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
+                }
+                val statusDot by animateColorAsState(
+                    targetValue = if (running) HeroSuccessText else Color.White.copy(alpha = 0.45f),
+                    animationSpec = tween(300),
+                    label = "vpnStatusDot",
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(top = 2.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(7.dp)
+                            .clip(CircleShape)
+                            .background(statusDot),
+                    )
+                    Spacer(Modifier.width(5.dp))
                     Text(
                         text = stringResource(
                             if (running) R.string.dashboard_vpn_running else R.string.dashboard_vpn_stopped,
                         ),
                         style = MaterialTheme.typography.bodySmall,
-                        color = contentColor.copy(alpha = 0.8f),
-                    )
-                }
-                Spacer(Modifier.width(8.dp))
-                Button(onClick = onToggleVpn) {
-                    Text(
-                        stringResource(
-                            if (running) R.string.dashboard_vpn_stop else R.string.dashboard_vpn_start,
-                        ),
+                        fontWeight = if (running) FontWeight.SemiBold else FontWeight.Normal,
+                        color = if (running) HeroSuccessText else Color.White.copy(alpha = 0.90f),
                     )
                 }
             }
-
-            HorizontalDivider(
-                modifier = Modifier.padding(vertical = 12.dp),
-                color = contentColor.copy(alpha = 0.15f),
-            )
-
-            Text(
-                text = stringResource(R.string.dashboard_speed_now),
-                style = MaterialTheme.typography.labelMedium,
-                color = contentColor.copy(alpha = 0.8f),
-            )
-            Spacer(Modifier.height(4.dp))
-            Row(modifier = Modifier.fillMaxWidth()) {
-                LiveSpeedColumn(
-                    label = stringResource(R.string.dashboard_download),
-                    value = ByteFormatters.formatSpeed(state.liveRxBytesPerSec),
-                    color = contentColor,
-                    modifier = Modifier.weight(1f),
+            Spacer(Modifier.width(8.dp))
+            Button(
+                onClick = onToggleVpn,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = buttonContainer,
+                    contentColor = buttonContent,
+                ),
+            ) {
+                Icon(
+                    imageVector = if (running) Icons.Filled.Close else Icons.Filled.PlayArrow,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
                 )
-                LiveSpeedColumn(
-                    label = stringResource(R.string.dashboard_upload),
-                    value = ByteFormatters.formatSpeed(state.liveTxBytesPerSec),
-                    color = contentColor,
-                    modifier = Modifier.weight(1f),
+                Spacer(Modifier.width(4.dp))
+                Text(
+                    stringResource(
+                        if (running) R.string.dashboard_vpn_stop else R.string.dashboard_vpn_start,
+                    ),
                 )
             }
+        }
 
-            Spacer(Modifier.height(8.dp))
+        HorizontalDivider(
+            modifier = Modifier.padding(vertical = 14.dp),
+            color = Color.White.copy(alpha = 0.15f),
+        )
+
+        Text(
+            text = stringResource(R.string.dashboard_speed_now),
+            style = MaterialTheme.typography.labelMedium,
+            color = Color.White.copy(alpha = 0.90f),
+        )
+        Spacer(Modifier.height(8.dp))
+        Row(modifier = Modifier.fillMaxWidth()) {
+            HeroSpeedColumn(
+                label = stringResource(R.string.dashboard_download),
+                value = ByteFormatters.formatSpeed(state.liveRxBytesPerSec),
+                iconRes = R.drawable.ic_download,
+                modifier = Modifier.weight(1f),
+            )
+            HeroSpeedColumn(
+                label = stringResource(R.string.dashboard_upload),
+                value = ByteFormatters.formatSpeed(state.liveTxBytesPerSec),
+                iconRes = R.drawable.ic_upload,
+                modifier = Modifier.weight(1f),
+            )
+        }
+
+        Spacer(Modifier.height(12.dp))
+        Surface(
+            color = Color.White.copy(alpha = 0.1f),
+            shape = RoundedCornerShape(14.dp),
+        ) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.List,
+                    contentDescription = null,
+                    tint = Color.White.copy(alpha = 0.85f),
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(Modifier.width(8.dp))
                 Text(
                     text = stringResource(R.string.dashboard_today_usage),
                     style = MaterialTheme.typography.bodySmall,
-                    color = contentColor.copy(alpha = 0.8f),
+                    color = Color.White.copy(alpha = 0.90f),
                     modifier = Modifier.weight(1f),
                 )
                 Text(
                     text = ByteFormatters.formatBytes(state.todayTotalBytes, state.displayUnit),
                     style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    color = contentColor,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White,
                 )
             }
+        }
 
-            val stopMessage = when (state.vpnStopReason) {
-                VpnStopReason.REVOKED_BY_OTHER_VPN -> stringResource(R.string.firewall_stopped_revoked)
-                VpnStopReason.PERMISSION_DENIED -> stringResource(R.string.firewall_stopped_permission)
-                VpnStopReason.ERROR -> stringResource(R.string.firewall_stopped_error)
-                else -> null
+        val stopMessage = when (state.vpnStopReason) {
+            VpnStopReason.REVOKED_BY_OTHER_VPN -> stringResource(R.string.firewall_stopped_revoked)
+            VpnStopReason.PERMISSION_DENIED -> stringResource(R.string.firewall_stopped_permission)
+            VpnStopReason.ERROR -> stringResource(R.string.firewall_stopped_error)
+            else -> null
+        }
+        AnimatedVisibility(visible = !running && stopMessage != null) {
+            if (stopMessage != null) {
+                Row(
+                    modifier = Modifier.padding(top = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Warning,
+                        contentDescription = null,
+                        tint = HeroWarningText,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = stopMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = HeroWarningText,
+                    )
+                }
             }
-            if (!running && stopMessage != null) {
-                Text(
-                    text = stopMessage,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error,
-                    modifier = Modifier.padding(top = 8.dp),
-                )
-            }
+        }
+    }
+}
+
+@Composable
+private fun HeroSpeedColumn(
+    label: String,
+    value: String,
+    iconRes: Int,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = Color.White.copy(alpha = 0.12f),
+        ) {
+            Icon(
+                painter = painterResource(iconRes),
+                contentDescription = null,
+                tint = Color.White.copy(alpha = 0.85f),
+                modifier = Modifier
+                    .padding(7.dp)
+                    .size(18.dp),
+            )
+        }
+        Spacer(Modifier.width(8.dp))
+        Column {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = Color.White.copy(alpha = 0.90f),
+            )
+            Text(
+                text = value,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = Color.White,
+            )
         }
     }
 }
@@ -306,180 +731,187 @@ private fun networkLabel(state: DashboardUiState): String {
 }
 
 @Composable
-private fun LiveSpeedColumn(
-    label: String,
-    value: String,
-    color: Color,
-    modifier: Modifier = Modifier,
+private fun SummaryRow(
+    state: DashboardUiState,
+    onOpenSpeed: () -> Unit,
+    onOpenPackages: () -> Unit,
 ) {
-    Column(modifier = modifier) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelSmall,
-            color = color.copy(alpha = 0.75f),
-        )
-        Text(
-            text = value,
-            style = MaterialTheme.typography.titleMedium,
-            fontWeight = FontWeight.Medium,
-            color = color,
-        )
-    }
-}
-
-@Composable
-private fun SpeedLimitCard(state: DashboardUiState, onEdit: () -> Unit) {
-    val speed = state.speed
-    val unlimited = stringResource(R.string.speed_unlimited)
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
-        ),
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = stringResource(R.string.dashboard_speed_limit_title),
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
+    val fontScale = LocalDensity.current.fontScale
+    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+        if (maxWidth < 330.dp || fontScale >= 1.3f) {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                SpeedSummaryTile(
+                    state = state,
+                    onClick = onOpenSpeed,
+                    modifier = Modifier.fillMaxWidth(),
                 )
-                Text(
-                    text = stringResource(
-                        if (speed.enabled) R.string.dashboard_speed_limit_on else R.string.dashboard_speed_limit_off,
-                    ),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (speed.enabled) {
-                        MaterialTheme.colorScheme.primary
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    },
+                PackageSummaryTile(
+                    state = state,
+                    onClick = onOpenPackages,
+                    modifier = Modifier.fillMaxWidth(),
                 )
-                if (speed.hasLimit) {
-                    Text(
-                        text = stringResource(
-                            R.string.dashboard_speed_limit_download,
-                            ByteFormatters.formatKbps(speed.downloadKbps, unlimited),
-                        ),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(top = 4.dp),
-                    )
-                    Text(
-                        text = stringResource(
-                            R.string.dashboard_speed_limit_upload,
-                            ByteFormatters.formatKbps(speed.uploadKbps, unlimited),
-                        ),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
             }
-            TextButton(onClick = onEdit) {
-                Text(stringResource(R.string.dashboard_speed_limit_edit))
+        } else {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(IntrinsicSize.Max),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                SpeedSummaryTile(
+                    state = state,
+                    onClick = onOpenSpeed,
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight(),
+                )
+                PackageSummaryTile(
+                    state = state,
+                    onClick = onOpenPackages,
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight(),
+                )
             }
         }
     }
 }
 
 @Composable
-private fun PackagesCard(state: DashboardUiState, onAddPackage: () -> Unit) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
-        ),
+private fun SpeedSummaryTile(
+    state: DashboardUiState,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val speed = state.speed
+    val colors = statusColors
+    val unlimited = stringResource(R.string.speed_unlimited)
+    NetpilotCard(
+        modifier = modifier
+            .clip(MaterialTheme.shapes.large)
+            .clickable(onClick = onClick),
+        contentPadding = PaddingValues(14.dp),
     ) {
-        Column(modifier = Modifier.padding(14.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconBadge(imageVector = Icons.Filled.PlayArrow)
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = stringResource(R.string.dashboard_speed_limit_title),
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Icon(
+                imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+        Spacer(Modifier.height(10.dp))
+        Text(
+            text = stringResource(
+                if (speed.enabled) R.string.dashboard_speed_limit_on else R.string.dashboard_speed_limit_off,
+            ),
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.Bold,
+            color = if (speed.enabled) colors.success else MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Spacer(Modifier.height(4.dp))
+        Text(
+            text = if (speed.hasLimit) {
+                stringResource(
+                    R.string.dashboard_speed_limit_summary,
+                    ByteFormatters.formatKbps(speed.downloadKbps, unlimited),
+                    ByteFormatters.formatKbps(speed.uploadKbps, unlimited),
+                )
+            } else {
+                unlimited
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun PackageSummaryTile(
+    state: DashboardUiState,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val card = state.packages.firstOrNull()
+    val colors = statusColors
+    NetpilotCard(
+        modifier = modifier
+            .clip(MaterialTheme.shapes.large)
+            .clickable(onClick = onClick),
+        contentPadding = PaddingValues(14.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconBadge(imageVector = Icons.Filled.ShoppingCart)
+            Spacer(Modifier.width(8.dp))
             Text(
                 text = stringResource(R.string.dashboard_packages_title),
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
             )
-            if (state.packages.isEmpty()) {
-                Text(
-                    text = stringResource(R.string.dashboard_packages_empty),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(top = 6.dp),
-                )
-                Spacer(Modifier.height(8.dp))
-                Button(onClick = onAddPackage) {
-                    Text(stringResource(R.string.dashboard_packages_add))
-                }
-            } else {
-                for (card in state.packages) {
-                    Column(modifier = Modifier.padding(top = 12.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                text = card.name,
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Medium,
-                                modifier = Modifier.weight(1f),
-                            )
-                            Text(
-                                text = "${(card.usedPercent * 100f).roundToInt()}%",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = if (card.exhausted) {
-                                    MaterialTheme.colorScheme.error
-                                } else {
-                                    MaterialTheme.colorScheme.primary
-                                },
-                            )
-                        }
-                        Spacer(Modifier.height(6.dp))
-                        LinearProgressIndicator(
-                            progress = { card.usedPercent.coerceIn(0f, 1f) },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(6.dp)
-                                .clip(RoundedCornerShape(3.dp)),
-                            color = if (card.exhausted) {
-                                MaterialTheme.colorScheme.error
-                            } else {
-                                MaterialTheme.colorScheme.primary
-                            },
-                            trackColor = MaterialTheme.colorScheme.surfaceVariant,
-                        )
-                        Spacer(Modifier.height(6.dp))
-                        Text(
-                            text = stringResource(
-                                R.string.dashboard_packages_remaining,
-                                ByteFormatters.formatBytes(card.remainingBytes, state.displayUnit),
-                            ),
-                            style = MaterialTheme.typography.bodySmall,
-                            fontWeight = FontWeight.Medium,
-                            color = if (card.exhausted) {
-                                MaterialTheme.colorScheme.error
-                            } else {
-                                MaterialTheme.colorScheme.onSurface
-                            },
-                        )
-                        Text(
-                            text = packageDaysText(card),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
-            }
+            Icon(
+                imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+        Spacer(Modifier.height(10.dp))
+        if (card == null) {
+            Text(
+                text = stringResource(R.string.dashboard_packages_none_short),
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = stringResource(R.string.dashboard_packages_add),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.primary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        } else {
+            Text(
+                text = card.name,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = stringResource(
+                    R.string.dashboard_packages_remaining,
+                    ByteFormatters.formatBytes(card.remainingBytes, state.displayUnit),
+                ),
+                style = MaterialTheme.typography.bodySmall,
+                color = if (card.exhausted) colors.danger else MaterialTheme.colorScheme.onSurfaceVariant,
+                fontWeight = if (card.exhausted) FontWeight.SemiBold else FontWeight.Normal,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
-}
-
-@Composable
-private fun packageDaysText(card: DashboardPackageCard): String = when {
-    card.exhausted -> stringResource(R.string.dashboard_packages_exhausted)
-    card.estimatedDaysLeft == null -> stringResource(R.string.dashboard_packages_no_usage)
-    card.willLastUntilRenewal -> stringResource(R.string.dashboard_packages_lasts_until_renewal)
-    else -> stringResource(R.string.dashboard_packages_days_left, card.estimatedDaysLeft)
 }
 
 @Composable
@@ -487,32 +919,43 @@ private fun UsagePermissionCard(
     onOpenMonitor: () -> Unit,
     onGrant: () -> Unit,
 ) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.secondaryContainer,
-        ),
-    ) {
-        Column(modifier = Modifier.padding(14.dp)) {
-            Text(
-                text = stringResource(R.string.dashboard_usage_permission_title),
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold,
+    val colors = statusColors
+    NetpilotCard(containerColor = colors.warningContainer) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconBadge(
+                imageVector = Icons.Filled.Lock,
+                containerColor = colors.warning.copy(alpha = 0.18f),
+                contentColor = colors.onWarningContainer,
             )
-            Text(
-                text = stringResource(R.string.dashboard_usage_permission_body),
-                style = MaterialTheme.typography.bodySmall,
-                modifier = Modifier.padding(top = 4.dp),
-            )
-            Spacer(Modifier.height(8.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = onGrant) {
-                    Text(stringResource(R.string.dashboard_usage_permission_grant))
-                }
-                TextButton(onClick = onOpenMonitor) {
-                    Text(stringResource(R.string.dashboard_top_apps_view_all))
-                }
+            Spacer(Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = stringResource(R.string.dashboard_usage_permission_title),
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.onWarningContainer,
+                )
+                Text(
+                    text = stringResource(R.string.dashboard_usage_permission_body),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.onWarningContainer.copy(alpha = 0.85f),
+                    modifier = Modifier.padding(top = 2.dp),
+                )
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(onClick = onGrant) {
+                Icon(
+                    imageVector = Icons.Filled.Check,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp),
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(stringResource(R.string.dashboard_usage_permission_grant))
+            }
+            TextButton(onClick = onOpenMonitor) {
+                Text(stringResource(R.string.dashboard_top_apps_view_all))
             }
         }
     }
@@ -523,45 +966,25 @@ private fun TopAppsCard(
     state: DashboardUiState,
     onOpenMonitor: () -> Unit,
 ) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
-        ),
-    ) {
-        Column(modifier = Modifier.padding(14.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = stringResource(R.string.dashboard_top_apps_title),
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.weight(1f),
-                )
+    NetpilotCard(modifier = Modifier.animateContentSize()) {
+        SectionHeader(
+            title = stringResource(R.string.dashboard_top_apps_title),
+            icon = Icons.Filled.Star,
+            trailing = {
                 TextButton(onClick = onOpenMonitor) {
                     Text(stringResource(R.string.dashboard_top_apps_view_all))
                 }
-            }
-            when {
-                state.isLoading && state.topApps.isEmpty() -> {
-                    Text(
-                        text = stringResource(R.string.dashboard_loading),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                state.topApps.isEmpty() -> {
-                    Text(
-                        text = stringResource(R.string.dashboard_top_apps_empty),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                else -> {
-                    for (row in state.topApps) {
-                        TopAppRow(row = row, unit = state.displayUnit)
-                    }
-                }
+            },
+        )
+        if (state.topApps.isEmpty()) {
+            Spacer(Modifier.height(10.dp))
+            EmptyState(
+                text = stringResource(R.string.dashboard_top_apps_empty),
+                icon = Icons.AutoMirrored.Filled.List,
+            )
+        } else {
+            for (row in state.topApps) {
+                TopAppRow(row = row, unit = state.displayUnit)
             }
         }
     }
@@ -572,7 +995,7 @@ private fun TopAppRow(row: DashboardTopAppUi, unit: DisplayUnit) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(top = 10.dp),
+            .padding(top = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         TopAppIcon(row)
@@ -589,22 +1012,17 @@ private fun TopAppRow(row: DashboardTopAppUi, unit: DisplayUnit) {
                 )
                 if (row.isSystemApp) {
                     Spacer(Modifier.width(6.dp))
-                    Badge(text = stringResource(R.string.monitor_badge_system))
+                    TagBadge(text = stringResource(R.string.monitor_badge_system))
                 }
                 if (row.isDeleted) {
                     Spacer(Modifier.width(6.dp))
-                    Badge(text = stringResource(R.string.monitor_badge_deleted))
+                    TagBadge(text = stringResource(R.string.monitor_badge_deleted))
                 }
             }
             Spacer(Modifier.height(6.dp))
-            LinearProgressIndicator(
-                progress = { row.progress.coerceIn(0f, 1f) },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(6.dp)
-                    .clip(RoundedCornerShape(3.dp)),
-                color = MaterialTheme.colorScheme.primary,
-                trackColor = MaterialTheme.colorScheme.surfaceVariant,
+            AnimatedProgressBar(
+                progress = row.progress,
+                height = 6.dp,
             )
         }
         Spacer(Modifier.width(8.dp))
@@ -618,21 +1036,23 @@ private fun TopAppRow(row: DashboardTopAppUi, unit: DisplayUnit) {
 
 @Composable
 private fun TopAppIcon(row: DashboardTopAppUi) {
-    val shape = RoundedCornerShape(9.dp)
+    val shape = RoundedCornerShape(IconBadgeDefaults.AppIconCorner)
+    val size = IconBadgeDefaults.AppIconSize
     if (row.icon != null) {
         Image(
             bitmap = row.icon,
             contentDescription = null,
             modifier = Modifier
-                .size(36.dp)
+                .size(size)
                 .clip(shape),
         )
     } else {
         Box(
             modifier = Modifier
-                .size(36.dp)
+                .size(size)
                 .clip(shape)
-                .background(MaterialTheme.colorScheme.surfaceVariant),
+                .background(MaterialTheme.colorScheme.surfaceVariant)
+                .clearAndSetSemantics {},
             contentAlignment = Alignment.Center,
         ) {
             Text(
@@ -641,20 +1061,5 @@ private fun TopAppIcon(row: DashboardTopAppUi) {
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
-    }
-}
-
-@Composable
-private fun Badge(text: String) {
-    Surface(
-        color = MaterialTheme.colorScheme.surfaceVariant,
-        contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-        shape = RoundedCornerShape(6.dp),
-    ) {
-        Text(
-            text = text,
-            style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
-            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-        )
     }
 }

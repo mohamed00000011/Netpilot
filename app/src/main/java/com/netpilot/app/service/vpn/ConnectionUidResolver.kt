@@ -19,10 +19,11 @@ class ConnectionUidResolver(context: Context) {
         .getSystemService(ConnectivityManager::class.java)
 
     private val flowCache = ConcurrentHashMap<String, CachedUid>()
+
+    private data class TableSnapshot(val loadedAtMs: Long, val entries: List<ProcNetEntry>)
+
     private val tableLock = Any()
-    private var tableProtocol: Int = -1
-    private var tableLoadedAtMs: Long = 0L
-    private var tableEntries: List<ProcNetEntry> = emptyList()
+    private val tableCache = HashMap<Int, TableSnapshot>()
 
     @Volatile
     private var lastTableCleanupMs: Long = 0L
@@ -77,15 +78,22 @@ class ConnectionUidResolver(context: Context) {
 
         val entries = snapshotTable(protocol, now)
         val uid = ProcNetParser.findUid(entries, srcIp, srcPort, dstIp, dstPort)
-        flowCache[cacheKey] = CachedUid(uid, now)
-        cleanupCacheIfNeeded(now)
+        if (uid >= 0) {
+            // Never cache a miss: the socket may simply not be in the snapshot yet, and a
+            // cached -1 would misclassify the flow for a whole second.
+            flowCache[cacheKey] = CachedUid(uid, now)
+            cleanupCacheIfNeeded(now)
+        }
         return uid
     }
 
     private fun snapshotTable(protocol: Int, nowMs: Long): List<ProcNetEntry> {
         synchronized(tableLock) {
-            if (tableProtocol == protocol && nowMs - tableLoadedAtMs <= TABLE_CACHE_TTL_MS) {
-                return tableEntries
+            // One cached snapshot per protocol so alternating TCP/UDP traffic does not
+            // re-read /proc/net on every packet.
+            val cached = tableCache[protocol]
+            if (cached != null && nowMs - cached.loadedAtMs <= TABLE_CACHE_TTL_MS) {
+                return cached.entries
             }
             val files = if (protocol == 6) {
                 listOf("/proc/net/tcp" to false, "/proc/net/tcp6" to true)
@@ -105,9 +113,7 @@ class ConnectionUidResolver(context: Context) {
                 } ?: continue
                 entries.addAll(ProcNetParser.parseTable(text, ipv6))
             }
-            tableProtocol = protocol
-            tableLoadedAtMs = nowMs
-            tableEntries = entries
+            tableCache[protocol] = TableSnapshot(nowMs, entries)
             return entries
         }
     }
