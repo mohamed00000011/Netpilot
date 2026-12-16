@@ -170,6 +170,26 @@ class PackageAttributionTest {
     }
 
     @Test
+    fun sumBytesIgnoresDeviceWideAggregateRow() {
+        val bucketMs = UsageAggregator.DEFAULT_BUCKET_MS
+        val wifi = pkg(NetworkType.WIFI, createdAt = 0L)
+        val appRow = record(NetworkType.WIFI, bucketStart = bucketMs, rx = 1000, tx = 100)
+        val aggregateRow = appRow.copy(
+            uid = UsageSampleReconciler.UID_ALL,
+            packageName = "uid:-1",
+            rxForegroundBytes = 9000,
+            txForegroundBytes = 900,
+        )
+        val total = PackageAttribution.sumBytes(
+            pkg = wifi,
+            records = listOf(appRow, aggregateRow),
+            cycleStartMs = 0L,
+            nowMs = 3L * bucketMs,
+        )
+        assertEquals(1100L, total)
+    }
+
+    @Test
     fun sumBytesReturnsZeroWhenNowIsAtOrBeforeEffectiveStart() {
         val bucketMs = UsageAggregator.DEFAULT_BUCKET_MS
         val wifi = pkg(NetworkType.WIFI, createdAt = 2L * bucketMs)

@@ -44,6 +44,8 @@ object PackageAttribution {
         var total = 0L
         for (record in records) {
             if (record.bucketStart >= nowMs) continue
+            // Never count the device-wide aggregate row alongside per-app rows.
+            if (record.uid == UsageSampleReconciler.UID_ALL || record.packageName == "uid:-1") continue
             if (!matches(pkg, record)) continue
             val bucketEnd = if (record.bucketStart > Long.MAX_VALUE - bucketMs) {
                 Long.MAX_VALUE

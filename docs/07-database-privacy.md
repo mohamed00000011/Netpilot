@@ -67,7 +67,7 @@
 > **استبعاد سطر `UID_ALL` التجميعي (`uid:-1`):**
 > - يتجاهل `SystemUsageCollector` أي Bucket يكون فيه `uid == NetworkStats.Bucket.UID_ALL (-1)` في كل من القراءة التفصيلية (`queryDetails`) والقراءة الملخصة (`querySummary`) حتى لا يُسجَّل سطر «إجمالي الاستهلاك» بجانب التطبيقات ونقطة الاتصال.
 > - تُحذف تلقائياً أثناء `TrafficSyncManager.sync()` أي سجلات قديمة محفوظة بـ `packageName = 'uid:-1'` لتنظيف قاعدة بيانات المستخدمين الحاليين.
-> - كحماية إضافية تستبعد `MonitorListBuilder` و`DashboardSummaryBuilder` المفتاح `uid:-1` من القوائم والمجاميع.
+> - كحماية إضافية تستبعد `MonitorListBuilder` و`DashboardSummaryBuilder` المفتاح `uid:-1` من القوائم والمجاميع، ويستبعده أيضاً `PackageAttribution.sumBytes` عند حساب استهلاك الباقة حتى لا يتضاعف الإجمالي فوق استهلاك التطبيقات.
 >
 > **محاذاة استهلاك الباقات (`alignBucketStart`):**
 > - لقطات `usage_snapshots` محفوظة ببداية فترة الساعتين (`bucketStart`). عند احتساب استهلاك الباقة تُحاذى قيمتا `createdAt` و`cycleResetAt` إلى بداية فترة الساعتين عبر `UsageAggregator.alignBucketStart(...)`، ثم تُحاذى بداية الاحتساب الفعلية بنفس الطريقة مع عدم النزول قبل `cycleStartMs` (إذا أُعيد تعيين الدورة في نفس الدورة الحالية).

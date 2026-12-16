@@ -1,7 +1,10 @@
 package com.netpilot.app.data.update
 
+import android.Manifest
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
 import com.netpilot.app.domain.engine.FirewallPolicy
@@ -182,23 +185,43 @@ class TemporaryInstallerBypass(
                 }
             }
             try {
+                val permissions = arrayOf(
+                    "android.permission.PACKAGE_VERIFICATION_AGENT",
+                    Manifest.permission.INSTALL_PACKAGES,
+                )
                 val agents = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    pm.getPackagesHoldingPermissions(
-                        arrayOf("android.permission.PACKAGE_VERIFICATION_AGENT"),
-                        PackageManager.PackageInfoFlags.of(0),
-                    )
+                    pm.getPackagesHoldingPermissions(permissions, PackageManager.PackageInfoFlags.of(0))
                 } else {
                     @Suppress("DEPRECATION")
-                    pm.getPackagesHoldingPermissions(
-                        arrayOf("android.permission.PACKAGE_VERIFICATION_AGENT"),
-                        0,
-                    )
+                    pm.getPackagesHoldingPermissions(permissions, 0)
                 }
                 for (info in agents.orEmpty()) {
                     result.add(info.packageName)
                 }
             } catch (_: RuntimeException) {
                 // Ignore devices without this query support.
+            }
+            // Also include whichever package actually handles APK installation on this
+            // device (OEM installers are not always in the known list).
+            try {
+                val probe = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(
+                        Uri.parse("content://com.netpilot.app.fileprovider/updates/netpilot-update.apk"),
+                        "application/vnd.android.package-archive",
+                    )
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                val handlers = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    pm.queryIntentActivities(probe, PackageManager.ResolveInfoFlags.of(0))
+                } else {
+                    @Suppress("DEPRECATION")
+                    pm.queryIntentActivities(probe, 0)
+                }
+                for (info in handlers.orEmpty()) {
+                    info.activityInfo?.packageName?.let { result.add(it) }
+                }
+            } catch (_: RuntimeException) {
+                // Ignore query failures; known packages still work.
             }
             return result
         }

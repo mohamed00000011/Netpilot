@@ -44,6 +44,8 @@ object FirewallPolicy {
         "com.miui.packageinstaller",
         "com.miui.guardprovider",
         "com.miui.securitycenter",
+        "com.miui.securitycore",
+        "com.miui.securityscan",
         "com.xiaomi.market",
         // Samsung (One UI)
         "com.samsung.android.packageinstaller",
