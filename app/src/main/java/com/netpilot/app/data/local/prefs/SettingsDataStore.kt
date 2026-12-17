@@ -2,23 +2,44 @@ package com.netpilot.app.data.local.prefs
 
 import android.content.Context
 import androidx.datastore.core.DataStore
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.netpilot.app.domain.engine.NetworkSpeedPolicy
 import com.netpilot.app.domain.model.DisplayUnit
-import com.netpilot.app.domain.model.FirewallMode
 import com.netpilot.app.domain.repository.SettingsRepository
 import com.netpilot.app.domain.repository.WifiDropGuardState
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
+import java.io.IOException
 
 private val Context.netpilotDataStore: DataStore<Preferences> by preferencesDataStore(
     name = "netpilot_prefs",
+    // A corrupted prefs file must never crash the app: fall back to defaults instead.
+    corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() },
 )
+
+/**
+ * Pure decoding of persisted preference values. Unknown enum names (downgrade or
+ * corruption) fall back to the documented defaults, and speed limits are clamped
+ * to the supported range so no consumer ever sees a negative or oversized rate.
+ */
+internal object SettingsPrefsCodec {
+
+    fun displayUnit(raw: String?): DisplayUnit =
+        runCatching { DisplayUnit.valueOf(raw ?: DisplayUnit.AUTO.name) }
+            .getOrDefault(DisplayUnit.AUTO)
+
+    /** `0` stays unlimited; positive rates are clamped to the supported range. */
+    fun limitKbps(raw: Int?): Int = NetworkSpeedPolicy.sanitizeLimitKbps(raw ?: 0)
+}
 
 /**
  * Preferences DataStore implementation of [SettingsRepository].
@@ -28,43 +49,44 @@ class SettingsDataStore(context: Context) : SettingsRepository {
 
     private val dataStore = context.applicationContext.netpilotDataStore
 
-    override val firewallMode: Flow<FirewallMode> = dataStore.data.map { prefs ->
-        val raw = prefs[KEY_FIREWALL_MODE] ?: FirewallMode.BLACKLIST.name
-        runCatching { FirewallMode.valueOf(raw) }.getOrDefault(FirewallMode.BLACKLIST)
+    // IO errors on a damaged file surface as empty preferences instead of crashing
+    // every collector (the corruption handler above covers malformed content).
+    private val safeData: Flow<Preferences> = dataStore.data.catch { error ->
+        if (error is IOException) emit(emptyPreferences()) else throw error
     }
 
     override val speedLimitEnabled: Flow<Boolean> =
-        dataStore.data.map { it[KEY_SPEED_LIMIT_ENABLED] ?: false }
+        safeData.map { it[KEY_SPEED_LIMIT_ENABLED] ?: false }
 
     override val downloadLimitKbps: Flow<Int> =
-        dataStore.data.map { it[KEY_DOWNLOAD_LIMIT_KBPS] ?: 0 }
+        safeData.map { SettingsPrefsCodec.limitKbps(it[KEY_DOWNLOAD_LIMIT_KBPS]) }
 
     override val uploadLimitKbps: Flow<Int> =
-        dataStore.data.map { it[KEY_UPLOAD_LIMIT_KBPS] ?: 0 }
+        safeData.map { SettingsPrefsCodec.limitKbps(it[KEY_UPLOAD_LIMIT_KBPS]) }
 
     override val vpnEnabledDesired: Flow<Boolean> =
-        dataStore.data.map { it[KEY_VPN_ENABLED_DESIRED] ?: false }
+        safeData.map { it[KEY_VPN_ENABLED_DESIRED] ?: false }
 
     override val vpnWasActive: Flow<Boolean> =
-        dataStore.data.map { it[KEY_VPN_WAS_ACTIVE] ?: false }
+        safeData.map { it[KEY_VPN_WAS_ACTIVE] ?: false }
 
     override val autoStartOnBoot: Flow<Boolean> =
-        dataStore.data.map { it[KEY_AUTO_START_ON_BOOT] ?: true }
+        safeData.map { it[KEY_AUTO_START_ON_BOOT] ?: true }
 
     override val anomalyAlertsEnabled: Flow<Boolean> =
-        dataStore.data.map { it[KEY_ANOMALY_ALERTS_ENABLED] ?: true }
+        safeData.map { it[KEY_ANOMALY_ALERTS_ENABLED] ?: true }
 
     override val packageAlertsEnabled: Flow<Boolean> =
-        dataStore.data.map { it[KEY_PACKAGE_ALERTS_ENABLED] ?: true }
+        safeData.map { it[KEY_PACKAGE_ALERTS_ENABLED] ?: true }
 
-    override val blockedAttemptAlertsEnabled: Flow<Boolean> =
-        dataStore.data.map { it[KEY_BLOCKED_ATTEMPT_ALERTS_ENABLED] ?: true }
+    override val foregroundOverrideEnabled: Flow<Boolean> =
+        safeData.map { it[KEY_FOREGROUND_OVERRIDE_ENABLED] ?: false }
 
     override val wifiDropGuardEnabled: Flow<Boolean> =
-        dataStore.data.map { it[KEY_WIFI_DROP_GUARD_ENABLED] ?: true }
+        safeData.map { it[KEY_WIFI_DROP_GUARD_ENABLED] ?: true }
 
     override val wifiDropGuardState: Flow<WifiDropGuardState> =
-        dataStore.data.map { prefs ->
+        safeData.map { prefs ->
             WifiDropGuardState(
                 active = prefs[KEY_WIFI_DROP_GUARD_ACTIVE] ?: false,
                 prevEnabled = prefs[KEY_WIFI_DROP_GUARD_PREV_ENABLED] ?: false,
@@ -74,22 +96,17 @@ class SettingsDataStore(context: Context) : SettingsRepository {
         }
 
     override val showSpeedInNotification: Flow<Boolean> =
-        dataStore.data.map { it[KEY_SHOW_SPEED_IN_NOTIFICATION] ?: false }
+        safeData.map { it[KEY_SHOW_SPEED_IN_NOTIFICATION] ?: false }
 
     override val speedSlidersLinked: Flow<Boolean> =
-        dataStore.data.map { it[KEY_SPEED_SLIDERS_LINKED] ?: true }
+        safeData.map { it[KEY_SPEED_SLIDERS_LINKED] ?: true }
 
-    override val displayUnit: Flow<DisplayUnit> = dataStore.data.map { prefs ->
-        val raw = prefs[KEY_DISPLAY_UNIT] ?: DisplayUnit.AUTO.name
-        runCatching { DisplayUnit.valueOf(raw) }.getOrDefault(DisplayUnit.AUTO)
+    override val displayUnit: Flow<DisplayUnit> = safeData.map { prefs ->
+        SettingsPrefsCodec.displayUnit(prefs[KEY_DISPLAY_UNIT])
     }
 
     override val logsClearedAtMs: Flow<Long> =
-        dataStore.data.map { it[KEY_LOGS_CLEARED_AT_MS] ?: 0L }
-
-    override suspend fun setFirewallMode(mode: FirewallMode) {
-        dataStore.edit { it[KEY_FIREWALL_MODE] = mode.name }
-    }
+        safeData.map { it[KEY_LOGS_CLEARED_AT_MS] ?: 0L }
 
     override suspend fun setSpeedLimitEnabled(enabled: Boolean) {
         dataStore.edit { it[KEY_SPEED_LIMIT_ENABLED] = enabled }
@@ -123,8 +140,8 @@ class SettingsDataStore(context: Context) : SettingsRepository {
         dataStore.edit { it[KEY_PACKAGE_ALERTS_ENABLED] = enabled }
     }
 
-    override suspend fun setBlockedAttemptAlertsEnabled(enabled: Boolean) {
-        dataStore.edit { it[KEY_BLOCKED_ATTEMPT_ALERTS_ENABLED] = enabled }
+    override suspend fun setForegroundOverrideEnabled(enabled: Boolean) {
+        dataStore.edit { it[KEY_FOREGROUND_OVERRIDE_ENABLED] = enabled }
     }
 
     override suspend fun setWifiDropGuardEnabled(enabled: Boolean) {
@@ -166,7 +183,6 @@ class SettingsDataStore(context: Context) : SettingsRepository {
     }
 
     private companion object {
-        val KEY_FIREWALL_MODE = stringPreferencesKey("firewall_mode")
         val KEY_SPEED_LIMIT_ENABLED = booleanPreferencesKey("speed_limit_enabled")
         val KEY_DOWNLOAD_LIMIT_KBPS = intPreferencesKey("download_limit_kbps")
         val KEY_UPLOAD_LIMIT_KBPS = intPreferencesKey("upload_limit_kbps")
@@ -175,7 +191,7 @@ class SettingsDataStore(context: Context) : SettingsRepository {
         val KEY_AUTO_START_ON_BOOT = booleanPreferencesKey("auto_start_on_boot")
         val KEY_ANOMALY_ALERTS_ENABLED = booleanPreferencesKey("anomaly_alerts_enabled")
         val KEY_PACKAGE_ALERTS_ENABLED = booleanPreferencesKey("package_alerts_enabled")
-        val KEY_BLOCKED_ATTEMPT_ALERTS_ENABLED = booleanPreferencesKey("blocked_attempt_alerts_enabled")
+        val KEY_FOREGROUND_OVERRIDE_ENABLED = booleanPreferencesKey("foreground_override_enabled")
         val KEY_WIFI_DROP_GUARD_ENABLED = booleanPreferencesKey("wifi_drop_guard_enabled")
         val KEY_WIFI_DROP_GUARD_ACTIVE = booleanPreferencesKey("wifi_drop_guard_active")
         val KEY_WIFI_DROP_GUARD_PREV_ENABLED = booleanPreferencesKey("wifi_drop_guard_prev_enabled")

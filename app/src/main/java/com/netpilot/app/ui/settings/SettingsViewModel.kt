@@ -15,12 +15,15 @@ import com.netpilot.app.data.update.UpdateDownloadFailure
 import com.netpilot.app.data.update.UpdateDownloadResult
 import com.netpilot.app.domain.model.DisplayUnit
 import com.netpilot.app.domain.model.UpdateInfo
+import com.netpilot.app.service.widget.NetpilotWidgetProvider
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 sealed interface UpdateUiState {
     data object Idle : UpdateUiState
@@ -36,7 +39,8 @@ data class SettingsUiState(
     val autoStartOnBoot: Boolean = true,
     val packageAlertsEnabled: Boolean = true,
     val anomalyAlertsEnabled: Boolean = true,
-    val blockedAttemptAlertsEnabled: Boolean = true,
+    val foregroundOverrideEnabled: Boolean = false,
+    val hasUsageAccess: Boolean = true,
     val wifiDropGuardEnabled: Boolean = true,
     val displayUnit: DisplayUnit = DisplayUnit.AUTO,
     val showSpeedInNotification: Boolean = false,
@@ -55,9 +59,12 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
     private val _uiState = MutableStateFlow(
         SettingsUiState(
             hasNotificationPermission = PermissionHelper.hasNotificationPermission(context),
+            hasUsageAccess = PermissionHelper.hasUsageAccess(context),
         ),
     )
     val uiState: StateFlow<SettingsUiState> = _uiState.asStateFlow()
+
+    private var installLaunchInProgress = false
 
     init {
         val settings = container.settingsRepository
@@ -77,8 +84,8 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
             }
         }
         viewModelScope.launch {
-            settings.blockedAttemptAlertsEnabled.collect { enabled ->
-                _uiState.update { it.copy(blockedAttemptAlertsEnabled = enabled) }
+            settings.foregroundOverrideEnabled.collect { enabled ->
+                _uiState.update { it.copy(foregroundOverrideEnabled = enabled) }
             }
         }
         viewModelScope.launch {
@@ -105,6 +112,7 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
             it.copy(
                 ignoringBatteryOptimizations = ignoring,
                 hasNotificationPermission = notificationsGranted,
+                hasUsageAccess = PermissionHelper.hasUsageAccess(context),
             )
         }
         val updateState = _uiState.value.updateState
@@ -114,7 +122,7 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
             container.appUpdateManager.hasDownloadedUpdate() &&
             container.appUpdateManager.canRequestPackageInstalls()
         ) {
-            viewModelScope.launch { finishInstall(pending) }
+            launchInstall(pending)
         }
     }
 
@@ -170,22 +178,25 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
                 UpdateDownloadResult.Failed(UpdateDownloadFailure.IO)
             }
             when (result) {
-                is UpdateDownloadResult.Success -> finishInstall(info)
-                is UpdateDownloadResult.Failed -> _uiState.update { state ->
-                    state.copy(
-                        updateState = UpdateUiState.Error(
-                            messageRes = when (result.reason) {
-                                UpdateDownloadFailure.NETWORK -> R.string.settings_update_error_network
-                                UpdateDownloadFailure.CHECKSUM_MISMATCH,
-                                UpdateDownloadFailure.MISSING_CHECKSUM,
-                                -> R.string.settings_update_error_checksum
-                                UpdateDownloadFailure.INVALID_URL,
-                                UpdateDownloadFailure.IO,
-                                -> R.string.settings_update_error_download
-                            },
-                            retryInfo = info,
-                        ),
-                    )
+                is UpdateDownloadResult.Success -> launchInstall(info)
+                is UpdateDownloadResult.Failed -> {
+                    container.updateStateHolder.setPendingInstallUpdate(null)
+                    _uiState.update { state ->
+                        state.copy(
+                            updateState = UpdateUiState.Error(
+                                messageRes = when (result.reason) {
+                                    UpdateDownloadFailure.NETWORK -> R.string.settings_update_error_network
+                                    UpdateDownloadFailure.CHECKSUM_MISMATCH,
+                                    UpdateDownloadFailure.MISSING_CHECKSUM,
+                                    -> R.string.settings_update_error_checksum
+                                    UpdateDownloadFailure.INVALID_URL,
+                                    UpdateDownloadFailure.IO,
+                                    -> R.string.settings_update_error_download
+                                },
+                                retryInfo = info,
+                            ),
+                        )
+                    }
                 }
             }
         }
@@ -209,13 +220,33 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
         }
     }
 
-    private suspend fun finishInstall(info: UpdateInfo) {
-        val packages = TemporaryInstallerBypass.discoverInstalledPackages(context)
-        if (packages.isNotEmpty()) {
-            val generation = container.temporaryInstallerBypass.activateAndAwaitApplied(packages)
-            container.temporaryInstallerBypass.markInstallerLaunched(generation)
+    /**
+     * Serializes installer launches. A screen resume can race the download coroutine
+     * that just completed, and two concurrent installs would activate the temporary
+     * installer bypass twice.
+     */
+    private fun launchInstall(info: UpdateInfo) {
+        if (installLaunchInProgress) return
+        installLaunchInProgress = true
+        viewModelScope.launch {
+            try {
+                finishInstall(info)
+            } finally {
+                installLaunchInProgress = false
+            }
         }
-        when (container.appUpdateManager.installDownloadedUpdate(info.sha256)) {
+    }
+
+    private suspend fun finishInstall(info: UpdateInfo) {
+        val outcome = withContext(Dispatchers.IO) {
+            val packages = TemporaryInstallerBypass.discoverInstalledPackages(context)
+            if (packages.isNotEmpty()) {
+                val generation = container.temporaryInstallerBypass.activateAndAwaitApplied(packages)
+                container.temporaryInstallerBypass.markInstallerLaunched(generation)
+            }
+            container.appUpdateManager.installDownloadedUpdate(info.sha256)
+        }
+        when (outcome) {
             InstallOutcome.INSTALLER_OPENED -> {
                 container.updateStateHolder.setPendingInstallUpdate(null)
                 _uiState.update {
@@ -240,37 +271,56 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
         }
     }
 
+    /** Runs a persistence write and surfaces one Arabic error instead of crashing. */
+    private fun persist(block: suspend () -> Unit) {
+        viewModelScope.launch {
+            try {
+                block()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                _uiState.update { it.copy(messageRes = R.string.settings_save_failed) }
+            }
+        }
+    }
+
     fun setAutoStartOnBoot(enabled: Boolean) {
-        viewModelScope.launch { container.settingsRepository.setAutoStartOnBoot(enabled) }
+        persist { container.settingsRepository.setAutoStartOnBoot(enabled) }
     }
 
     fun setPackageAlertsEnabled(enabled: Boolean) {
-        viewModelScope.launch { container.settingsRepository.setPackageAlertsEnabled(enabled) }
+        persist { container.settingsRepository.setPackageAlertsEnabled(enabled) }
     }
 
     fun setAnomalyAlertsEnabled(enabled: Boolean) {
-        viewModelScope.launch { container.settingsRepository.setAnomalyAlertsEnabled(enabled) }
+        persist { container.settingsRepository.setAnomalyAlertsEnabled(enabled) }
     }
 
-    fun setBlockedAttemptAlertsEnabled(enabled: Boolean) {
-        viewModelScope.launch { container.settingsRepository.setBlockedAttemptAlertsEnabled(enabled) }
+    fun setForegroundOverrideEnabled(enabled: Boolean) {
+        persist { container.settingsRepository.setForegroundOverrideEnabled(enabled) }
     }
 
     fun setWifiDropGuardEnabled(enabled: Boolean) {
-        viewModelScope.launch {
+        persist {
             container.settingsRepository.setWifiDropGuardEnabled(enabled)
             if (!enabled) {
-                container.networkSpeedCoordinator.clearGuardIfActive()
+                // Restore the speed saved before the guard instead of leaving the
+                // temporary 64 Kbps throttle applied with no way back.
+                container.networkSpeedCoordinator.restoreGuardIfActive()
             }
         }
     }
 
     fun setDisplayUnit(unit: DisplayUnit) {
-        viewModelScope.launch { container.settingsRepository.setDisplayUnit(unit) }
+        persist {
+            container.settingsRepository.setDisplayUnit(unit)
+            // The widget formats its numbers with the same setting.
+            NetpilotWidgetProvider.requestUpdate(context)
+        }
     }
 
     fun setShowSpeedInNotification(enabled: Boolean) {
-        viewModelScope.launch { container.settingsRepository.setShowSpeedInNotification(enabled) }
+        persist { container.settingsRepository.setShowSpeedInNotification(enabled) }
     }
 
     /**
@@ -302,8 +352,14 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
         }
     }
 
-    fun consumeMessage() {
-        _uiState.update { it.copy(messageRes = null) }
+    fun consumeMessage(expectedRes: Int? = null) {
+        _uiState.update { state ->
+            if (expectedRes == null || state.messageRes == expectedRes) {
+                state.copy(messageRes = null)
+            } else {
+                state
+            }
+        }
     }
 
     class Factory(private val container: AppContainer) : ViewModelProvider.Factory {

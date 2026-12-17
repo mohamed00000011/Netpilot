@@ -1,7 +1,10 @@
 package com.netpilot.app.ui.dashboard
 
+import com.netpilot.app.domain.model.AppUsageSummary
 import com.netpilot.app.domain.model.DataPackage
 import com.netpilot.app.domain.model.NetworkType
+import com.netpilot.app.ui.monitor.MonitorEntryInput
+import com.netpilot.app.ui.monitor.MonitorListBuilder
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -82,6 +85,7 @@ class DashboardSummaryBuilderTest {
         assertEquals(2L * 1024L * 1024L * 1024L, card.usedBytes)
         assertEquals(8L * 1024L * 1024L * 1024L, card.remainingBytes)
         assertEquals(0.2f, card.usedPercent, 0.0001f)
+        assertEquals(80, card.remainingPercent)
         assertFalse(card.exhausted)
     }
 
@@ -106,36 +110,55 @@ class DashboardSummaryBuilderTest {
     }
 
     @Test
-    fun cycleUsageTotalSumsActiveCardsWithOverflowProtection() {
-        val zone = ZoneId.of("UTC")
-        val now = LocalDate.of(2026, 12, 16).atStartOfDay(zone).toInstant().toEpochMilli()
-        val pkg = DataPackage(
-            id = 1L,
-            name = "أ",
-            networkType = NetworkType.WIFI,
-            limitBytes = 1000L,
-            cycleStartDay = 1,
-            trackedDeltaBytes = 300L,
-            isActive = true,
-            createdAt = now - 86_400_000L,
+    fun deviceTotalMatchesMonitorCurrentCycleTotalAndSkipsUidAll() {
+        val summaries = listOf(
+            summary("com.app.a", 10, rx = 1_200L, tx = 300L),
+            summary("com.app.b", 11, rx = 4_000L, tx = 500L),
+            summary("uid:-5", -5, rx = 800L, tx = 100L),
+            summary("uid:-1", -1, rx = 999_999L, tx = 999_999L),
         )
-        val cards = DashboardSummaryBuilder.activePackageCards(
-            listOf(pkg, pkg.copy(id = 2L, trackedDeltaBytes = 450L)),
-            now,
-            zone,
-        )
-        assertEquals(750L, DashboardSummaryBuilder.cycleUsageTotal(cards))
-        assertEquals(0L, DashboardSummaryBuilder.cycleUsageTotal(emptyList()))
-        assertEquals(
-            Long.MAX_VALUE,
-            DashboardSummaryBuilder.cycleUsageTotal(
-                listOf(
-                    DashboardPackageCard(1L, "a", Long.MAX_VALUE - 1L, 10L, 0L, 0f, null, false),
-                    DashboardPackageCard(2L, "b", 5L, 10L, 0L, 0f, null, false),
-                ),
-            ),
-        )
+        val monitorInputs = summaries.map {
+            MonitorEntryInput(
+                key = it.packageName,
+                label = it.packageName,
+                isSystemApp = false,
+                isDeleted = false,
+                rxBytes = it.rxBytes,
+                txBytes = it.txBytes,
+                foregroundBytes = it.foregroundBytes,
+                backgroundBytes = it.backgroundBytes,
+                hasAnomaly = false,
+                uid = it.uid,
+            )
+        }
+        val monitorTotal = MonitorListBuilder.build(monitorInputs, query = "").totalBytes
+        assertEquals(6_900L, monitorTotal)
+        assertEquals(monitorTotal, DashboardSummaryBuilder.deviceTotalBytes(summaries))
     }
+
+    @Test
+    fun deviceTotalSaturatesInsteadOfOverflowing() {
+        val summaries = listOf(
+            summary("a", 1, rx = Long.MAX_VALUE, tx = 0L),
+            summary("b", 2, rx = 100L, tx = Long.MAX_VALUE),
+        )
+        assertEquals(Long.MAX_VALUE, DashboardSummaryBuilder.deviceTotalBytes(summaries))
+        assertEquals(0L, DashboardSummaryBuilder.deviceTotalBytes(emptyList()))
+    }
+
+    private fun summary(
+        packageName: String,
+        uid: Int,
+        rx: Long,
+        tx: Long,
+    ) = AppUsageSummary(
+        packageName = packageName,
+        uid = uid,
+        rxBytes = rx,
+        txBytes = tx,
+        foregroundBytes = rx + tx,
+        backgroundBytes = 0L,
+    )
 
     @Test
     fun speedSummaryClampsNegativeValuesAndReportsLimit() {

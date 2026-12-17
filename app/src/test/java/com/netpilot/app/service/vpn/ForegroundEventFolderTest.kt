@@ -85,4 +85,14 @@ class ForegroundEventFolderTest {
         assertEquals("com.example.blocked", state.currentPackage)
         assertTrue(ForegroundEventFolder.isPackageForeground(state, "com.example.blocked", 4150L, graceMs))
     }
+
+    @Test
+    fun secondaryProfileUidsAreRecognizedAsUnobservable() {
+        // Current user apps (including isolated UIDs below 100_000) stay observable.
+        assertFalse(ForegroundEventFolder.isUnobservableProfileUid(10_123))
+        assertFalse(ForegroundEventFolder.isUnobservableProfileUid(99_999))
+        // Work profile / cloned apps live at userId * 100_000 + appId.
+        assertTrue(ForegroundEventFolder.isUnobservableProfileUid(100_123))
+        assertTrue(ForegroundEventFolder.isUnobservableProfileUid(1_010_123))
+    }
 }

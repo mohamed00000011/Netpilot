@@ -23,8 +23,8 @@ android {
         minSdk = 26
         targetSdk = 35
         // docs/08-roadmap-testing.md: versionCode = major * 10000 + minor * 100 + patch
-        versionCode = 10018
-        versionName = "1.0.18"
+        versionCode = 10021
+        versionName = "1.0.21"
         // M6: GitHub Releases manifest URL (matches mohamed00000011/Netpilot).
         buildConfigField(
             "String",

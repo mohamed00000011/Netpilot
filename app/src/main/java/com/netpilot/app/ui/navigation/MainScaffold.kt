@@ -10,17 +10,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.List
-import androidx.compose.material.icons.automirrored.outlined.List
-import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.ShoppingCart
-import androidx.compose.material.icons.outlined.Home
-import androidx.compose.material.icons.outlined.Lock
-import androidx.compose.material.icons.outlined.PlayArrow
-import androidx.compose.material.icons.outlined.ShoppingCart
+import androidx.annotation.DrawableRes
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
@@ -39,8 +29,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -62,16 +52,15 @@ import com.netpilot.app.ui.speed.SpeedScreen
 private data class TopLevelDestination(
     val route: String,
     val labelRes: Int,
-    val icon: ImageVector,
-    val selectedIcon: ImageVector,
+    @DrawableRes val iconRes: Int,
 )
 
 private val topLevelDestinations = listOf(
-    TopLevelDestination(Routes.DASHBOARD, R.string.nav_dashboard, Icons.Outlined.Home, Icons.Filled.Home),
-    TopLevelDestination(Routes.MONITOR, R.string.nav_monitor, Icons.AutoMirrored.Outlined.List, Icons.AutoMirrored.Filled.List),
-    TopLevelDestination(Routes.SPEED, R.string.nav_speed, Icons.Outlined.PlayArrow, Icons.Filled.PlayArrow),
-    TopLevelDestination(Routes.FIREWALL, R.string.nav_firewall, Icons.Outlined.Lock, Icons.Filled.Lock),
-    TopLevelDestination(Routes.PACKAGES, R.string.nav_packages, Icons.Outlined.ShoppingCart, Icons.Filled.ShoppingCart),
+    TopLevelDestination(Routes.DASHBOARD, R.string.nav_dashboard, R.drawable.ic_home),
+    TopLevelDestination(Routes.MONITOR, R.string.nav_monitor, R.drawable.ic_monitor),
+    TopLevelDestination(Routes.SPEED, R.string.nav_speed, R.drawable.ic_speed),
+    TopLevelDestination(Routes.FIREWALL, R.string.nav_firewall, R.drawable.ic_shield),
+    TopLevelDestination(Routes.PACKAGES, R.string.nav_packages, R.drawable.ic_packages),
 )
 
 @Composable
@@ -133,12 +122,8 @@ fun MainScaffold(
                                 onClick = { navigateTopLevel(destination.route) },
                                 icon = {
                                     Icon(
-                                        imageVector = if (selected) {
-                                            destination.selectedIcon
-                                        } else {
-                                            destination.icon
-                                        },
-                                        contentDescription = label,
+                                        painter = painterResource(destination.iconRes),
+                                        contentDescription = null,
                                         modifier = Modifier
                                             .size(24.dp)
                                             .graphicsLayer {
@@ -172,17 +157,18 @@ fun MainScaffold(
                 navController = navController,
                 startDestination = Routes.DASHBOARD,
                 modifier = Modifier.padding(innerPadding),
+                // The app is forced RTL: forward navigation enters from the left and exits to the right.
                 enterTransition = {
-                    fadeIn(tween(220)) + slideInHorizontally(tween(260)) { it / 14 }
-                },
-                exitTransition = {
-                    fadeOut(tween(160)) + slideOutHorizontally(tween(220)) { -it / 14 }
-                },
-                popEnterTransition = {
                     fadeIn(tween(220)) + slideInHorizontally(tween(260)) { -it / 14 }
                 },
-                popExitTransition = {
+                exitTransition = {
                     fadeOut(tween(160)) + slideOutHorizontally(tween(220)) { it / 14 }
+                },
+                popEnterTransition = {
+                    fadeIn(tween(220)) + slideInHorizontally(tween(260)) { it / 14 }
+                },
+                popExitTransition = {
+                    fadeOut(tween(160)) + slideOutHorizontally(tween(220)) { -it / 14 }
                 },
             ) {
                 composable(Routes.DASHBOARD) {

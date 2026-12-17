@@ -13,10 +13,10 @@ import android.os.Build
 import com.netpilot.app.MainActivity
 import com.netpilot.app.R
 import com.netpilot.app.domain.engine.ByteFormatters
+import com.netpilot.app.domain.engine.NotificationIdPolicy
 import com.netpilot.app.domain.model.AnomalyEvent
 import com.netpilot.app.domain.model.DisplayUnit
 import com.netpilot.app.domain.model.NetworkType
-import com.netpilot.app.service.receiver.FirewallAlertActionReceiver
 import com.netpilot.app.service.receiver.NewNetworkSpeedActionReceiver
 import com.netpilot.app.service.receiver.WifiDropGuardActionReceiver
 import com.netpilot.app.ui.navigation.Routes
@@ -64,20 +64,28 @@ class NotificationHelper(private val context: Context) {
         val intent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
+        val notificationId =
+            NotificationIdPolicy.anomalyNotificationId(NOTIFICATION_ID_ANOMALY, event.packageName)
         val pendingIntent = PendingIntent.getActivity(
             context,
-            event.packageName.hashCode(),
+            NotificationIdPolicy.contentRequestCode(notificationId),
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         val notification = Notification.Builder(context, CHANNEL_ALERTS)
             .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle("استهلاك غير معتاد")
-            .setContentText("$appLabel استهلك ${ByteFormatters.formatBytes(event.windowBytes, displayUnit)} في آخر ساعة.")
+            .setContentTitle(context.getString(R.string.notification_anomaly_title))
+            .setContentText(
+                context.getString(
+                    R.string.notification_anomaly_body,
+                    appLabel,
+                    ByteFormatters.formatBytes(event.windowBytes, displayUnit),
+                ),
+            )
             .setContentIntent(pendingIntent)
             .setAutoCancel(true)
             .build()
-        manager.notify(NOTIFICATION_ID_ANOMALY + (event.packageName.hashCode() and ID_HASH_MASK), notification)
+        manager.notify(notificationId, notification)
         return true
     }
 
@@ -87,7 +95,7 @@ class NotificationHelper(private val context: Context) {
         }
         val pendingIntent = PendingIntent.getActivity(
             context,
-            0,
+            NotificationIdPolicy.contentRequestCode(NOTIFICATION_ID_VPN_STATUS),
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
@@ -126,7 +134,7 @@ class NotificationHelper(private val context: Context) {
         }
         val pendingIntent = PendingIntent.getActivity(
             context,
-            1,
+            NotificationIdPolicy.contentRequestCode(NOTIFICATION_ID_VPN_REVOKED),
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
@@ -153,9 +161,14 @@ class NotificationHelper(private val context: Context) {
         val intent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
+        val notificationId = NotificationIdPolicy.packageAlertNotificationId(
+            NOTIFICATION_ID_PACKAGE_ALERT,
+            packageId,
+            thresholdPercent,
+        )
         val pendingIntent = PendingIntent.getActivity(
             context,
-            3,
+            NotificationIdPolicy.contentRequestCode(notificationId),
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
@@ -181,7 +194,7 @@ class NotificationHelper(private val context: Context) {
             .setAutoCancel(true)
             .build()
         manager.notify(
-            NOTIFICATION_ID_PACKAGE_ALERT + (((packageId.hashCode() * 31) + thresholdPercent) and ID_HASH_MASK),
+            notificationId,
             notification,
         )
     }
@@ -195,7 +208,7 @@ class NotificationHelper(private val context: Context) {
         }
         val pendingIntent = PendingIntent.getActivity(
             context,
-            4,
+            NotificationIdPolicy.contentRequestCode(NOTIFICATION_ID_VPN_RESTORE),
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
@@ -207,107 +220,6 @@ class NotificationHelper(private val context: Context) {
             .setAutoCancel(true)
             .build()
         manager.notify(NOTIFICATION_ID_VPN_RESTORE, notification)
-    }
-
-    fun notifyNewAppInstalled(appLabel: String) {
-        if (!canPostNotifications()) return
-        val manager = context.getSystemService(NotificationManager::class.java) ?: return
-        val intent = Intent(context, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-        }
-        val pendingIntent = PendingIntent.getActivity(
-            context,
-            2,
-            intent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-        val notification = Notification.Builder(context, CHANNEL_ALERTS)
-            .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle(context.getString(R.string.notification_new_app_title))
-            .setContentText(context.getString(R.string.notification_new_app_body, appLabel))
-            .setContentIntent(pendingIntent)
-            .setAutoCancel(true)
-            .build()
-        manager.notify(NOTIFICATION_ID_NEW_APP + (appLabel.hashCode() and ID_HASH_MASK), notification)
-    }
-
-    /**
-     * Interactive alert shown when a real app tries to connect while blocked by the
-     * firewall (docs/02-requirements.md FW-06, v1.0.10).
-     */
-    fun notifyBlockedAppAttempt(uid: Int, packageName: String, networkType: NetworkType): Boolean {
-        if (!canPostNotifications()) return false
-        val manager = context.getSystemService(NotificationManager::class.java) ?: return false
-        val appLabel = resolveAppLabel(packageName)
-        val networkLabel = context.getString(
-            when (networkType) {
-                NetworkType.WIFI -> R.string.notification_blocked_network_wifi
-                NetworkType.MOBILE -> R.string.notification_blocked_network_mobile
-            },
-        )
-        val body = context.getString(R.string.notification_blocked_attempt_body, appLabel, networkLabel)
-        val notificationId = blockedAttemptNotificationId(packageName, networkType)
-        val launchIntent = Intent(context, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-        }
-        val contentIntent = PendingIntent.getActivity(
-            context,
-            notificationId,
-            launchIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-        val allowIntent = Intent(context, FirewallAlertActionReceiver::class.java).apply {
-            action = FirewallAlertActionReceiver.ACTION_ALLOW
-            putExtra(FirewallAlertActionReceiver.EXTRA_PACKAGE_NAME, packageName)
-            putExtra(FirewallAlertActionReceiver.EXTRA_UID, uid)
-            putExtra(FirewallAlertActionReceiver.EXTRA_NETWORK_TYPE, networkType.name)
-        }
-        val allowPendingIntent = PendingIntent.getBroadcast(
-            context,
-            notificationId,
-            allowIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-        val rejectIntent = Intent(context, FirewallAlertActionReceiver::class.java).apply {
-            action = FirewallAlertActionReceiver.ACTION_REJECT
-            putExtra(FirewallAlertActionReceiver.EXTRA_PACKAGE_NAME, packageName)
-            putExtra(FirewallAlertActionReceiver.EXTRA_UID, uid)
-            putExtra(FirewallAlertActionReceiver.EXTRA_NETWORK_TYPE, networkType.name)
-        }
-        val rejectPendingIntent = PendingIntent.getBroadcast(
-            context,
-            notificationId + 1,
-            rejectIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-        val actionIcon = Icon.createWithResource(context, R.drawable.ic_notification)
-        val allowAction = Notification.Action.Builder(
-            actionIcon,
-            context.getString(R.string.notification_blocked_allow),
-            allowPendingIntent,
-        ).build()
-        val rejectAction = Notification.Action.Builder(
-            actionIcon,
-            context.getString(R.string.notification_blocked_reject),
-            rejectPendingIntent,
-        ).build()
-        val notification = Notification.Builder(context, CHANNEL_ALERTS)
-            .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle(context.getString(R.string.notification_blocked_attempt_title))
-            .setContentText(body)
-            .setStyle(Notification.BigTextStyle().bigText(body))
-            .setContentIntent(contentIntent)
-            .addAction(allowAction)
-            .addAction(rejectAction)
-            .setAutoCancel(true)
-            .build()
-        manager.notify(notificationId, notification)
-        return true
-    }
-
-    fun cancelFirewallAlertNotification(packageName: String, networkType: NetworkType) {
-        val manager = context.getSystemService(NotificationManager::class.java) ?: return
-        manager.cancel(blockedAttemptNotificationId(packageName, networkType))
     }
 
     fun notifyNewNetworkSpeed(
@@ -325,7 +237,7 @@ class NotificationHelper(private val context: Context) {
         }
         val contentPending = PendingIntent.getActivity(
             context,
-            notificationId,
+            NotificationIdPolicy.contentRequestCode(notificationId),
             openSpeedIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
@@ -338,7 +250,7 @@ class NotificationHelper(private val context: Context) {
         }
         val unlimitedPending = PendingIntent.getBroadcast(
             context,
-            notificationId + 1,
+            NotificationIdPolicy.actionRequestCode(notificationId, 0),
             unlimitedIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
@@ -385,7 +297,7 @@ class NotificationHelper(private val context: Context) {
         }
         val contentPending = PendingIntent.getActivity(
             context,
-            NOTIFICATION_ID_WIFI_DROP_GUARD,
+            NotificationIdPolicy.contentRequestCode(NOTIFICATION_ID_WIFI_DROP_GUARD),
             openSpeedIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
@@ -395,7 +307,7 @@ class NotificationHelper(private val context: Context) {
         }
         val disablePending = PendingIntent.getBroadcast(
             context,
-            NOTIFICATION_ID_WIFI_DROP_GUARD + 1,
+            NotificationIdPolicy.actionRequestCode(NOTIFICATION_ID_WIFI_DROP_GUARD, 0),
             disableIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
@@ -405,7 +317,7 @@ class NotificationHelper(private val context: Context) {
         }
         val normalPending = PendingIntent.getBroadcast(
             context,
-            NOTIFICATION_ID_WIFI_DROP_GUARD + 2,
+            NotificationIdPolicy.actionRequestCode(NOTIFICATION_ID_WIFI_DROP_GUARD, 1),
             normalIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
@@ -441,22 +353,23 @@ class NotificationHelper(private val context: Context) {
         manager.cancel(NOTIFICATION_ID_WIFI_DROP_GUARD)
     }
 
+    /**
+     * Removes notifications left by app versions that still had the interactive
+     * blocked-app alert: its action receiver no longer exists, so its buttons would be dead.
+     */
+    fun cancelLegacyFirewallAlerts() {
+        try {
+            val manager = context.getSystemService(NotificationManager::class.java) ?: return
+            manager.activeNotifications
+                .filter { it.id in LEGACY_FIREWALL_ALERT_IDS }
+                .forEach { manager.cancel(it.id) }
+        } catch (_: RuntimeException) {
+            // Startup cleanup must never crash the app; the stale notification can wait.
+        }
+    }
+
     private fun newNetworkNotificationId(networkKey: String): Int =
-        NOTIFICATION_ID_NEW_NETWORK + (networkKey.hashCode() and ID_HASH_MASK)
-
-    private fun resolveAppLabel(packageName: String): String = try {
-        val info = context.packageManager.getApplicationInfo(packageName, 0)
-        context.packageManager.getApplicationLabel(info).toString().ifBlank { packageName }
-    } catch (_: PackageManager.NameNotFoundException) {
-        packageName
-    } catch (_: RuntimeException) {
-        packageName
-    }
-
-    private fun blockedAttemptNotificationId(packageName: String, networkType: NetworkType): Int {
-        val key = "$packageName|${networkType.name}"
-        return NOTIFICATION_ID_FIREWALL_ALERT + (key.hashCode() and ID_HASH_MASK)
-    }
+        NotificationIdPolicy.newNetworkNotificationId(NOTIFICATION_ID_NEW_NETWORK, networkKey)
 
     private fun canPostNotifications(): Boolean {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -467,7 +380,11 @@ class NotificationHelper(private val context: Context) {
             }
         }
         val manager = context.getSystemService(NotificationManager::class.java) ?: return false
-        return manager.areNotificationsEnabled()
+        if (!manager.areNotificationsEnabled()) return false
+        // A disabled channel drops notify() silently, so callers would wrongly believe
+        // the alert was shown (and stop retrying / record it as delivered).
+        val alertsChannel = manager.getNotificationChannel(CHANNEL_ALERTS) ?: return true
+        return alertsChannel.importance != NotificationManager.IMPORTANCE_NONE
     }
 
     companion object {
@@ -477,11 +394,11 @@ class NotificationHelper(private val context: Context) {
         private const val NOTIFICATION_ID_VPN_REVOKED = 1_002
         private const val NOTIFICATION_ID_VPN_RESTORE = 1_003
         private const val NOTIFICATION_ID_WIFI_DROP_GUARD = 1_004
-        private const val ID_HASH_MASK = 0xFFFF
-        private const val NOTIFICATION_ID_NEW_APP = 100_000
         private const val NOTIFICATION_ID_ANOMALY = 200_000
         private const val NOTIFICATION_ID_PACKAGE_ALERT = 300_000
-        private const val NOTIFICATION_ID_FIREWALL_ALERT = 400_000
         private const val NOTIFICATION_ID_NEW_NETWORK = 500_000
+
+        // Old base 400_000 plus a 16-bit hash, kept only to clean up after an update.
+        private val LEGACY_FIREWALL_ALERT_IDS = 400_000..465_535
     }
 }

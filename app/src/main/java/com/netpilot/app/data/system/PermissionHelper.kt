@@ -1,10 +1,12 @@
 package com.netpilot.app.data.system
 
+import android.Manifest
 import android.app.AppOpsManager
 import android.app.NotificationManager
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
@@ -36,19 +38,35 @@ object PermissionHelper {
     }
 
     fun openUsageAccessSettings(context: Context) {
-        startSafely(context, Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
+        val opened = startSafely(context, Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
+        if (!opened) openAppDetailsSettings(context)
+    }
+
+    fun openAppDetailsSettings(context: Context) {
+        startSafely(
+            context,
+            Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.parse("package:${context.packageName}"),
+            ),
+        )
     }
 
     fun hasNotificationPermission(context: Context): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return true
-        val nm = context.getSystemService(NotificationManager::class.java)
-        return nm?.areNotificationsEnabled() == true
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            return false
+        }
+        val nm = context.getSystemService(NotificationManager::class.java) ?: return false
+        return nm.areNotificationsEnabled()
     }
 
     fun openNotificationSettings(context: Context) {
         val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
             .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
-        startSafely(context, intent)
+        if (!startSafely(context, intent)) openAppDetailsSettings(context)
     }
 
     fun isIgnoringBatteryOptimizations(context: Context): Boolean {
@@ -79,7 +97,8 @@ object PermissionHelper {
     }
 
     fun openVpnSettings(context: Context) {
-        startSafely(context, Intent(Settings.ACTION_VPN_SETTINGS))
+        val opened = startSafely(context, Intent(Settings.ACTION_VPN_SETTINGS))
+        if (!opened) startSafely(context, Intent(Settings.ACTION_WIRELESS_SETTINGS))
     }
 
     fun openNotificationChannelSettings(context: Context, channelId: String) {
@@ -91,7 +110,7 @@ object PermissionHelper {
             val appNotificationIntent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
                 putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
             }
-            startSafely(context, appNotificationIntent)
+            if (!startSafely(context, appNotificationIntent)) openAppDetailsSettings(context)
         }
     }
 

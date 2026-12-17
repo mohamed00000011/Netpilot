@@ -41,7 +41,7 @@ fun CategoryFilterRow(
     }
 }
 
-private fun AppCategory.labelRes(): Int = when (this) {
+fun AppCategory.labelRes(): Int = when (this) {
     AppCategory.SOCIAL -> R.string.category_social
     AppCategory.MEDIA -> R.string.category_media
     AppCategory.GAMES -> R.string.category_games

@@ -280,6 +280,46 @@ class TokenBucketTrafficShaperTest {
     }
 
     @Test
+    fun remoteReceiveBufferFollowsTheDownloadLimitAndStaysDefaultWhenUnlimited() {
+        val unlimited = shaper(downloadKbps = 0, uploadKbps = 0)
+        assertEquals(0, unlimited.remoteReceiveBufferBytes())
+
+        // 256 Kbps = 32,000 B/s; /4 = 8,000 -> clamped up to the 16 KB floor.
+        val limited = shaper(downloadKbps = 256, uploadKbps = 256)
+        assertEquals(16_384, limited.remoteReceiveBufferBytes())
+
+        // 20 Mbps = 2,500,000 B/s; /4 = 625,000 -> clamped down to the 256 KB cap.
+        val fast = shaper(downloadKbps = 20_000, uploadKbps = 20_000)
+        assertEquals(262_144, fast.remoteReceiveBufferBytes())
+
+        // Disabling shaping restores the platform default immediately.
+        fast.setEnabled(false)
+        assertEquals(0, fast.remoteReceiveBufferBytes())
+    }
+
+    @Test
+    fun remoteReceiveBufferFollowsLiveRateUpdatesAndSkipsAMissingDownloadLimit() {
+        // Only the upload direction is limited: nothing to cap on the download sockets.
+        assertEquals(0, shaper(downloadKbps = 0, uploadKbps = 256).remoteReceiveBufferBytes())
+
+        val limited = shaper(downloadKbps = 512, uploadKbps = 512)
+        // 512 Kbps = 64,000 B/s; /4 = 16,000 -> clamped up to the 16 KB floor.
+        assertEquals(16_384, limited.remoteReceiveBufferBytes())
+
+        // 1 Mbps = 125,000 B/s; /4 = 31,250.
+        limited.updateRates(downloadKbps = 1_000, uploadKbps = 512, nowNanos = nowNs)
+        assertEquals(31_250, limited.remoteReceiveBufferBytes())
+
+        // 10 Mbps = 1,250,000 B/s; /4 = 312,500 -> clamped down to the 256 KB cap.
+        limited.updateRates(downloadKbps = 10_000, uploadKbps = 512, nowNanos = nowNs)
+        assertEquals(262_144, limited.remoteReceiveBufferBytes())
+
+        // Switching the download direction to unlimited removes the cap.
+        limited.updateRates(downloadKbps = 0, uploadKbps = 512, nowNanos = nowNs)
+        assertEquals(0, limited.remoteReceiveBufferBytes())
+    }
+
+    @Test
     fun ratesAreClampedToDocumentedRange() {
         val shaper = shaper(downloadKbps = 1, uploadKbps = 50_000)
         assertEquals(64, shaper.currentDownloadKbps())

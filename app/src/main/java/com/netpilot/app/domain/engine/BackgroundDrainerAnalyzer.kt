@@ -16,7 +16,7 @@ data class BackgroundDrainerInput(
     val backgroundBytes: Long,
 ) {
     val totalBytes: Long
-        get() = if (rxBytes > Long.MAX_VALUE - txBytes) Long.MAX_VALUE else rxBytes + txBytes
+        get() = ByteTotals.addSaturated(rxBytes, txBytes)
 }
 
 data class BackgroundDrainerItem(
@@ -50,8 +50,8 @@ object BackgroundDrainerAnalyzer {
                 val bg = input.backgroundBytes.coerceAtLeast(0L)
                 val rx = input.rxBytes.coerceAtLeast(0L)
                 val tx = input.txBytes.coerceAtLeast(0L)
-                val rxTx = if (rx > Long.MAX_VALUE - tx) Long.MAX_VALUE else rx + tx
-                val fgBg = if (fg > Long.MAX_VALUE - bg) Long.MAX_VALUE else fg + bg
+                val rxTx = ByteTotals.addSaturated(rx, tx)
+                val fgBg = ByteTotals.addSaturated(fg, bg)
                 val total = maxOf(rxTx, fgBg)
                 val percent = if (total > 0L) {
                     (bg.toDouble() / total.toDouble() * 100.0).coerceIn(0.0, 100.0)

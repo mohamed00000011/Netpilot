@@ -1,32 +1,41 @@
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:aapt="http://schemas.android.com/apk/res/aapt"
+    xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Sharp geometric shield inside the 66x66 safe zone (x 29..79, y 23..83.9) -->
-    <path android:pathData="M54,23 L79,31.5 L79,52.5 C79,66.5 70,77.4 56.2,83.4 C55,83.9 53,83.9 51.8,83.4 C38,77.4 29,66.5 29,52.5 L29,31.5 Z">
+    <!-- Faceted shield frame, fully inside the 66x66 safe zone (x 30..78, y 24..84.5). -->
+    <path android:pathData="M54,24 L78,32.5 L78,56 C78,69.5 68.5,79.5 54,84.5 C39.5,79.5 30,69.5 30,56 L30,32.5 Z">
         <aapt:attr name="android:fillColor">
             <gradient
                 android:type="linear"
-                android:startX="29"
-                android:startY="23"
-                android:endX="79"
-                android:endY="84"
+                android:startX="34"
+                android:startY="26"
+                android:endX="76"
+                android:endY="82"
                 android:startColor="#5EEAD4"
-                android:centerColor="#38BDF8"
+                android:centerColor="#22B8E6"
                 android:endColor="#2563EB" />
         </aapt:attr>
     </path>
-    <!-- Deep navy core so the white mark stays crisp on every launcher -->
+    <!-- Deep navy core keeps the white signal crisp on every launcher. -->
     <path
         android:fillColor="#071A30"
-        android:pathData="M54,30.8 L72.2,37.3 L72.2,52 C72.2,63 64.4,72.6 54,77.2 C43.6,72.6 35.8,63 35.8,52 L35.8,37.3 Z" />
-    <!-- Bold pilot chevrons (thick, readable at 48dp) -->
+        android:pathData="M54,32 L70.5,38.5 L70.5,55.5 C70.5,64.5 63.5,71.5 54,75.5 C44.5,71.5 37.5,64.5 37.5,55.5 L37.5,38.5 Z" />
+    <!-- Live signal: center dot + two broadcast arcs. -->
     <path
         android:fillColor="#FFFFFF"
-        android:pathData="M54,35.5 L69.5,53 L62.2,53 L54,43.5 L45.8,53 L38.5,53 Z" />
+        android:pathData="M50,60 A4,4 0 1 1 58,60 A4,4 0 1 1 50,60 Z" />
     <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M54,57 L63.8,71 L58.6,71 L54,64.5 L49.4,71 L44.2,71 Z" />
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeWidth="4.4"
+        android:pathData="M44.8,52.3 A12,12 0 0 1 63.2,52.3" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeWidth="4.4"
+        android:pathData="M39.45,47.8 A19,19 0 0 1 68.55,47.8" />
 </vector>

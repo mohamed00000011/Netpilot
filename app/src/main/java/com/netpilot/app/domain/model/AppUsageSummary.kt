@@ -1,5 +1,7 @@
 package com.netpilot.app.domain.model
 
+import com.netpilot.app.domain.engine.ByteTotals
+
 data class AppUsageSummary(
     val packageName: String,
     val uid: Int,
@@ -11,5 +13,5 @@ data class AppUsageSummary(
     val isSystemApp: Boolean = false,
 ) {
     val totalBytes: Long
-        get() = rxBytes + txBytes
+        get() = ByteTotals.addSaturated(rxBytes, txBytes)
 }

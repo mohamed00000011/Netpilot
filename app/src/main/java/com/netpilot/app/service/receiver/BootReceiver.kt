@@ -6,8 +6,6 @@ import android.content.Intent
 import android.net.VpnService
 import com.netpilot.app.NetpilotApp
 import com.netpilot.app.domain.engine.FirewallPolicy
-import com.netpilot.app.domain.model.FirewallMode
-import com.netpilot.app.domain.model.FirewallRule
 import com.netpilot.app.service.vpn.NetpilotVpnService
 import com.netpilot.app.service.worker.TrafficSyncWorker
 import kotlinx.coroutines.CancellationException
@@ -41,9 +39,8 @@ class BootReceiver : BroadcastReceiver() {
                 val autoStart = settings.autoStartOnBoot.first()
                 val wasActive = settings.vpnWasActive.first()
                 val speedEnabled = settings.speedLimitEnabled.first()
-                val firewallMode = settings.firewallMode.first()
                 val firewallRules = container.firewallRepository.getRules()
-                val firewallConfigured = hasActiveFirewallBlocking(firewallMode, firewallRules)
+                val firewallConfigured = FirewallPolicy.hasActiveBlocking(firewallRules)
                 val protectionConfigured = speedEnabled || firewallConfigured
                 val permissionGranted = try {
                     VpnService.prepare(appContext) == null
@@ -77,21 +74,6 @@ class BootReceiver : BroadcastReceiver() {
                 pendingResult.finish()
                 scope.cancel()
             }
-        }
-    }
-
-    private fun hasActiveFirewallBlocking(
-        mode: FirewallMode,
-        rules: List<FirewallRule>,
-    ): Boolean {
-        if (mode == FirewallMode.WHITELIST) return true
-        return rules.any { rule ->
-            if (rule.packageName in FirewallPolicy.DEFAULT_EXEMPT_PACKAGES ||
-                rule.uid in FirewallPolicy.DEFAULT_EXEMPT_UIDS
-            ) {
-                return@any false
-            }
-            !rule.allowWifi || !rule.allowMobile || rule.blockBackground
         }
     }
 

@@ -4,11 +4,10 @@ import com.netpilot.app.data.local.db.dao.FirewallRuleDao
 import com.netpilot.app.data.system.AppCatalogProvider
 import com.netpilot.app.domain.engine.FirewallEntryMerger
 import com.netpilot.app.domain.engine.FirewallPolicy
+import com.netpilot.app.domain.model.FirewallAppEntry
 import com.netpilot.app.domain.model.FirewallAppInfo
 import com.netpilot.app.domain.model.FirewallRule
-import com.netpilot.app.domain.model.FirewallRulesView
 import com.netpilot.app.domain.repository.FirewallRepository
-import com.netpilot.app.domain.repository.SettingsRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
@@ -16,28 +15,23 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 
 /**
- * Room + settings + installed-app catalog backed firewall repository.
+ * Room + installed-app catalog backed firewall repository.
  */
 class FirewallRepositoryImpl(
     private val dao: FirewallRuleDao,
-    private val settingsRepository: SettingsRepository,
     private val appCatalogProvider: AppCatalogProvider,
 ) : FirewallRepository {
 
     override fun observeRules(): Flow<List<FirewallRule>> =
         dao.observeAll().map { entities -> entities.map { it.toDomain() } }
 
-    override fun observeView(): Flow<FirewallRulesView> =
+    override fun observeView(): Flow<List<FirewallAppEntry>> =
         combine(
             dao.observeAll(),
-            settingsRepository.firewallMode,
             appCatalogProvider.catalogVersion,
-        ) { entities, mode, _ ->
+        ) { entities, _ ->
             val rules = entities.map { it.toDomain() }
-            FirewallRulesView(
-                mode = mode,
-                entries = FirewallEntryMerger.merge(resolveInstalledApps(rules), rules),
-            )
+            FirewallEntryMerger.merge(resolveInstalledApps(rules), rules)
         }.flowOn(Dispatchers.Default)
 
     override suspend fun getRules(): List<FirewallRule> =

@@ -5,7 +5,6 @@ import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import com.netpilot.app.data.local.db.entities.UsageSnapshotEntity
-import kotlinx.coroutines.flow.Flow
 
 @Dao
 interface UsageSnapshotDao {
@@ -30,15 +29,6 @@ interface UsageSnapshotDao {
         endMs: Long,
         networkType: String?,
     ): List<UsageSnapshotEntity>
-
-    @Query("SELECT * FROM usage_snapshots WHERE bucketStart >= :startMs AND bucketStart < :endMs AND networkType = :networkType ORDER BY bucketStart")
-    suspend fun getBetweenByNetwork(startMs: Long, endMs: Long, networkType: String): List<UsageSnapshotEntity>
-
-    @Query("SELECT COALESCE(SUM(rxForegroundBytes + txForegroundBytes + rxBackgroundBytes + txBackgroundBytes), 0) FROM usage_snapshots WHERE packageName = :packageName AND bucketStart >= :startMs AND bucketStart < :endMs")
-    suspend fun getTotalBytesForPackage(packageName: String, startMs: Long, endMs: Long): Long
-
-    @Query("SELECT * FROM usage_snapshots WHERE bucketStart >= :startMs AND bucketStart < :endMs AND packageName = :packageName ORDER BY bucketStart")
-    fun observePackageBetween(packageName: String, startMs: Long, endMs: Long): Flow<List<UsageSnapshotEntity>>
 
     @Query("DELETE FROM usage_snapshots WHERE packageName = :packageName")
     suspend fun deleteByPackageName(packageName: String)

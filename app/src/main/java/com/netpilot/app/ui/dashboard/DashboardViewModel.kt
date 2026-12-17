@@ -13,6 +13,8 @@ import com.netpilot.app.data.update.TemporaryInstallerBypass
 import com.netpilot.app.data.update.UpdateDownloadFailure
 import com.netpilot.app.data.update.UpdateDownloadResult
 import com.netpilot.app.domain.engine.AutoStartVpnInput
+import com.netpilot.app.domain.engine.CycleRangeResolver
+import com.netpilot.app.domain.engine.DayRangeResolver
 import com.netpilot.app.domain.engine.QuickSetupPlanner
 import com.netpilot.app.domain.engine.SetupPermissionState
 import com.netpilot.app.domain.model.DisplayUnit
@@ -33,8 +35,6 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.time.Instant
-import java.time.ZoneId
 
 data class DashboardTopAppUi(
     val key: String,
@@ -54,6 +54,7 @@ data class DashboardUiState(
         ignoresBatteryOptimizations = true,
         hasVpnPermission = true,
         hasUsageAccess = true,
+        hasLocationPermission = true,
     ),
     val autoStartEnabled: Boolean = true,
     val networkType: NetworkType? = null,
@@ -83,6 +84,7 @@ class DashboardViewModel(private val container: AppContainer) : ViewModel() {
     private var speedJob: Job? = null
     private var usageLoadJob: Job? = null
     private var usageLoadGeneration = 0L
+    private var installLaunchInProgress = false
 
     private val _uiState = MutableStateFlow(
         DashboardUiState(
@@ -139,10 +141,7 @@ class DashboardViewModel(private val container: AppContainer) : ViewModel() {
             ) { packages, now -> DashboardSummaryBuilder.activePackageCards(packages, now) }
                 .collect { cards ->
                     _uiState.update {
-                        it.copy(
-                            packages = cards,
-                            cycleTotalBytes = DashboardSummaryBuilder.cycleUsageTotal(cards),
-                        )
+                        it.copy(packages = cards)
                     }
                 }
         }
@@ -203,7 +202,7 @@ class DashboardViewModel(private val container: AppContainer) : ViewModel() {
                 UpdateDownloadResult.Failed(UpdateDownloadFailure.IO)
             }
             when (result) {
-                is UpdateDownloadResult.Success -> finishInstall(info)
+                is UpdateDownloadResult.Success -> launchInstall(info)
                 is UpdateDownloadResult.Failed -> {
                     container.updateStateHolder.setPendingInstallUpdate(null)
                     _uiState.update { it.copy(updateDownloading = false, updateError = true) }
@@ -212,13 +211,33 @@ class DashboardViewModel(private val container: AppContainer) : ViewModel() {
         }
     }
 
-    private suspend fun finishInstall(info: UpdateInfo?) {
-        val packages = TemporaryInstallerBypass.discoverInstalledPackages(context)
-        if (packages.isNotEmpty()) {
-            val generation = container.temporaryInstallerBypass.activateAndAwaitApplied(packages)
-            container.temporaryInstallerBypass.markInstallerLaunched(generation)
+    /**
+     * Serializes installer launches. A screen resume can race the download coroutine
+     * that just completed, and two concurrent installs would activate the temporary
+     * installer bypass twice.
+     */
+    private fun launchInstall(info: UpdateInfo?) {
+        if (installLaunchInProgress) return
+        installLaunchInProgress = true
+        viewModelScope.launch {
+            try {
+                finishInstall(info)
+            } finally {
+                installLaunchInProgress = false
+            }
         }
-        when (container.appUpdateManager.installDownloadedUpdate(info?.sha256)) {
+    }
+
+    private suspend fun finishInstall(info: UpdateInfo?) {
+        val outcome = withContext(Dispatchers.IO) {
+            val packages = TemporaryInstallerBypass.discoverInstalledPackages(context)
+            if (packages.isNotEmpty()) {
+                val generation = container.temporaryInstallerBypass.activateAndAwaitApplied(packages)
+                container.temporaryInstallerBypass.markInstallerLaunched(generation)
+            }
+            container.appUpdateManager.installDownloadedUpdate(info?.sha256)
+        }
+        when (outcome) {
             InstallOutcome.INSTALLER_OPENED -> {
                 container.updateStateHolder.setPendingInstallUpdate(null)
                 _uiState.update {
@@ -245,7 +264,7 @@ class DashboardViewModel(private val container: AppContainer) : ViewModel() {
             container.appUpdateManager.hasDownloadedUpdate() &&
             container.appUpdateManager.canRequestPackageInstalls()
         ) {
-            viewModelScope.launch { finishInstall(pending) }
+            launchInstall(pending)
         }
         refreshPermissions()
         timeTick.value = System.currentTimeMillis()
@@ -261,8 +280,14 @@ class DashboardViewModel(private val container: AppContainer) : ViewModel() {
                 syncThenLoadUsage()
             }
         } else {
+            usageLoadGeneration++
             _uiState.update {
-                it.copy(isLoading = false, todayTotalBytes = 0L, topApps = emptyList())
+                it.copy(
+                    isLoading = false,
+                    todayTotalBytes = 0L,
+                    cycleTotalBytes = 0L,
+                    topApps = emptyList(),
+                )
             }
         }
     }
@@ -284,6 +309,7 @@ class DashboardViewModel(private val container: AppContainer) : ViewModel() {
         ignoresBatteryOptimizations = PermissionHelper.isIgnoringBatteryOptimizations(context),
         hasVpnPermission = hasVpnPermission(),
         hasUsageAccess = hasUsageAccess,
+        hasLocationPermission = PermissionHelper.hasFineLocationPermission(context),
     )
 
     private fun hasVpnPermission(): Boolean = try {
@@ -308,8 +334,10 @@ class DashboardViewModel(private val container: AppContainer) : ViewModel() {
                     vpnPermissionGranted = hasVpnPermission(),
                     vpnRunning = vpnState.running,
                     manuallyStoppedInSession = container.vpnController.manuallyStoppedInSession,
+                    stoppedByUser = vpnState.stopReason == VpnStopReason.USER_STOPPED,
+                    revokedByAnotherVpn = vpnState.stopReason == VpnStopReason.REVOKED_BY_OTHER_VPN,
                 ),
-            ) && vpnState.stopReason != VpnStopReason.USER_STOPPED
+            )
             if (shouldStart) startVpn()
         }
     }
@@ -375,15 +403,13 @@ class DashboardViewModel(private val container: AppContainer) : ViewModel() {
         _uiState.update { it.copy(isLoading = true) }
         try {
             val now = System.currentTimeMillis()
-            val zone = ZoneId.systemDefault()
-            val startOfDayMs = Instant.ofEpochMilli(now)
-                .atZone(zone)
-                .toLocalDate()
-                .atStartOfDay(zone)
-                .toInstant()
-                .toEpochMilli()
+            val startOfDayMs = DayRangeResolver.startOfDayMs(now)
             val summaries = container.usageRepository.queryUsage(startOfDayMs, now + 1L, null)
-            val todayTotal = summaries.sumOf { it.rxBytes + it.txBytes }
+            val todayTotal = DashboardSummaryBuilder.deviceTotalBytes(summaries)
+            val activePackages = container.packageRepository.getActivePackages()
+            val cycleStartMs = CycleRangeResolver.currentCycleStartMs(activePackages, now)
+            val cycleSummaries = container.usageRepository.queryUsage(cycleStartMs, now + 1L, null)
+            val cycleTotal = DashboardSummaryBuilder.deviceTotalBytes(cycleSummaries)
 
             val catalog = container.appCatalogProvider
             val entries = withContext(Dispatchers.Default) {
@@ -431,6 +457,7 @@ class DashboardViewModel(private val container: AppContainer) : ViewModel() {
                     it.copy(
                         isLoading = false,
                         todayTotalBytes = todayTotal,
+                        cycleTotalBytes = cycleTotal,
                         topApps = rows,
                     )
                 }

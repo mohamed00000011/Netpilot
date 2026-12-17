@@ -2,7 +2,6 @@ package com.netpilot.app.domain.engine
 
 import com.netpilot.app.domain.model.NetworkType
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class UsageAggregatorTest {
@@ -86,23 +85,5 @@ class UsageAggregatorTest {
     fun identifierStaysNonNullDefaultEmptyString() {
         val records = UsageAggregator.aggregate(listOf(sample(identifier = "", rx = 10)))
         assertEquals("", records.single().networkIdentifier)
-    }
-
-    @Test
-    fun mergeByPackageSumsAllBucketsForPackage() {
-        val records = UsageAggregator.aggregate(
-            listOf(
-                sample(timestamp = 0L, rx = 100, tx = 10),
-                sample(timestamp = twoHours, rx = 200, tx = 20),
-                sample(timestamp = 0L, packageName = "com.other.app", uid = 10200, rx = 50, tx = 5),
-            ),
-        )
-        val merged = UsageAggregator.mergeByPackage(records)
-        assertEquals(2, merged.size)
-        val mergedApp = merged.first { it.packageName == "com.example.app" }
-        assertEquals(300L, mergedApp.rxForegroundBytes)
-        assertEquals(30L, mergedApp.txForegroundBytes)
-        assertEquals(330L, mergedApp.totalBytes)
-        assertTrue(merged.any { it.packageName == "com.other.app" && it.totalBytes == 55L })
     }
 }

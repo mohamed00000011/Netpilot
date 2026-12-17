@@ -25,7 +25,6 @@ class MonitorListBuilderTest {
         txBytes = tx,
         foregroundBytes = foreground,
         backgroundBytes = background,
-        lastConnectedAt = 1000L,
         hasAnomaly = anomaly,
     )
 
@@ -39,8 +38,7 @@ class MonitorListBuilderTest {
             ),
             query = "",
         )
-        assertEquals(listOf("B", "C", "A"), result.items.map { it.input.label })
-        assertEquals(1f, result.items.first().progress, 0.0001f)
+        assertEquals(listOf("B", "C", "A"), result.items.map { it.label })
     }
 
     @Test
@@ -53,8 +51,8 @@ class MonitorListBuilderTest {
             ),
             query = "  tube ",
         )
-        assertEquals(listOf("YouTube"), result.items.map { it.input.label })
-        assertEquals(1000L, result.items.single().input.totalBytes)
+        assertEquals(listOf("YouTube"), result.items.map { it.label })
+        assertEquals(1000L, result.items.single().totalBytes)
     }
 
     @Test
@@ -73,19 +71,6 @@ class MonitorListBuilderTest {
     }
 
     @Test
-    fun progressIsRelativeToHighestVisibleUsage() {
-        val result = MonitorListBuilder.build(
-            listOf(
-                entry("a", "A", rx = 100, tx = 0),
-                entry("b", "B", rx = 400, tx = 0),
-            ),
-            query = "",
-        )
-        assertEquals(0.25f, result.items.first { it.input.key == "a" }.progress, 0.0001f)
-        assertEquals(1f, result.items.first { it.input.key == "b" }.progress, 0.0001f)
-    }
-
-    @Test
     fun emptyInputProducesEmptyListAndZeroTotals() {
         val result = MonitorListBuilder.build(emptyList(), query = "x")
         assertTrue(result.items.isEmpty())
@@ -101,7 +86,7 @@ class MonitorListBuilderTest {
             ),
             query = "",
         )
-        assertEquals(listOf("Alpha", "Beta"), result.items.map { it.input.label })
+        assertEquals(listOf("Alpha", "Beta"), result.items.map { it.label })
     }
 
     @Test
@@ -123,7 +108,7 @@ class MonitorListBuilderTest {
             ),
             query = "",
         )
-        val merged = result.items.single { it.input.key == "com.app" }.input
+        val merged = result.items.single { it.key == "com.app" }
         assertEquals(300L, merged.rxBytes)
         assertEquals(30L, merged.txBytes)
         assertEquals(270L, merged.foregroundBytes)
@@ -145,7 +130,7 @@ class MonitorListBuilderTest {
             ),
             query = "",
         )
-        val merged = result.items.first { it.input.key == "com.app" }.input
+        val merged = result.items.first { it.key == "com.app" }
         assertEquals(Long.MAX_VALUE, merged.rxBytes)
         assertEquals(Long.MAX_VALUE, merged.txBytes)
         assertEquals(Long.MAX_VALUE, merged.totalBytes)
@@ -164,7 +149,7 @@ class MonitorListBuilderTest {
             ),
             query = "",
         )
-        assertEquals(listOf("Chrome", "نقطة الاتصال (Hotspot)"), result.items.map { it.input.label })
+        assertEquals(listOf("Chrome", "نقطة الاتصال (Hotspot)"), result.items.map { it.label })
         assertEquals(1200L, result.totalBytes)
     }
 }

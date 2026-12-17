@@ -37,15 +37,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
-import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.DateRange
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.ShoppingCart
-import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -154,6 +152,13 @@ fun DashboardScreen(
         setupTick++
     }
 
+    val locationSetupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) {
+        viewModel.refreshPermissions()
+        setupTick++
+    }
+
     LaunchedEffect(setupRunning, setupTick) {
         if (!setupRunning) return@LaunchedEffect
         val permissions = viewModel.uiState.value.setupPermission
@@ -201,6 +206,9 @@ fun DashboardScreen(
                     viewModel.refreshPermissions()
                     setupTick++
                 }
+            }
+            QuickSetupStep.LOCATION -> {
+                locationSetupLauncher.launch(Manifest.permission.ACCESS_FINE_LOCATION)
             }
             QuickSetupStep.USAGE_ACCESS -> {
                 PermissionHelper.openUsageAccessSettings(context)
@@ -253,6 +261,14 @@ fun DashboardScreen(
             }
         },
         onGrantUsageAccess = { PermissionHelper.openUsageAccessSettings(context) },
+        onOpenInstallSettings = {
+            val opened = try {
+                app.container.appUpdateManager.openInstallPermissionSettings()
+            } catch (_: RuntimeException) {
+                false
+            }
+            if (!opened) PermissionHelper.openAppDetailsSettings(context)
+        },
         onUpdateApp = viewModel::downloadAndInstallUpdate,
         onDismissUpdate = viewModel::dismissUpdateBanner,
     )
@@ -269,6 +285,7 @@ private fun DashboardContent(
     onOpenPackages: () -> Unit,
     onToggleVpn: () -> Unit,
     onGrantUsageAccess: () -> Unit,
+    onOpenInstallSettings: () -> Unit,
     onUpdateApp: () -> Unit,
     onDismissUpdate: () -> Unit,
 ) {
@@ -306,6 +323,7 @@ private fun DashboardContent(
                         progress = state.updateProgress,
                         error = state.updateError,
                         permissionNeeded = state.updatePermissionNeeded,
+                        onOpenInstallSettings = onOpenInstallSettings,
                         onUpdate = onUpdateApp,
                         onDismiss = onDismissUpdate,
                     )
@@ -358,7 +376,7 @@ private fun QuickSetupCard(
     NetpilotCard(containerColor = colors.warningContainer) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             IconBadge(
-                imageVector = Icons.Filled.Lock,
+                resId = R.drawable.ic_shield,
                 containerColor = colors.warning.copy(alpha = 0.18f),
                 contentColor = colors.onWarningContainer,
             )
@@ -398,6 +416,7 @@ private fun UpdateBanner(
     progress: Float,
     error: Boolean,
     permissionNeeded: Boolean,
+    onOpenInstallSettings: () -> Unit,
     onUpdate: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -471,15 +490,28 @@ private fun UpdateBanner(
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Button(onClick = onUpdate) {
-                    Icon(
-                        imageVector = Icons.Filled.Refresh,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp),
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text(stringResource(R.string.dashboard_update_now))
+                if (permissionNeeded) {
+                    Button(onClick = onOpenInstallSettings) {
+                        Icon(
+                            imageVector = Icons.Filled.Settings,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(stringResource(R.string.settings_update_open_settings))
+                    }
+                } else {
+                    Button(onClick = onUpdate) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_download),
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(stringResource(R.string.dashboard_update_now))
+                    }
                 }
                 TextButton(onClick = onDismiss) {
                     Text(stringResource(R.string.dashboard_update_later))
@@ -567,6 +599,7 @@ private fun StatusCard(state: DashboardUiState, onToggleVpn: () -> Unit) {
             Spacer(Modifier.width(8.dp))
             Button(
                 onClick = onToggleVpn,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = buttonContainer,
                     contentColor = buttonContent,
@@ -579,9 +612,11 @@ private fun StatusCard(state: DashboardUiState, onToggleVpn: () -> Unit) {
                 )
                 Spacer(Modifier.width(4.dp))
                 Text(
-                    stringResource(
+                    text = stringResource(
                         if (running) R.string.dashboard_vpn_stop else R.string.dashboard_vpn_start,
                     ),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }
@@ -627,7 +662,7 @@ private fun StatusCard(state: DashboardUiState, onToggleVpn: () -> Unit) {
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Icon(
-                        imageVector = Icons.AutoMirrored.Filled.List,
+                        painter = painterResource(R.drawable.ic_monitor),
                         contentDescription = null,
                         tint = Color.White.copy(alpha = 0.85f),
                         modifier = Modifier.size(18.dp),
@@ -637,6 +672,8 @@ private fun StatusCard(state: DashboardUiState, onToggleVpn: () -> Unit) {
                         text = stringResource(R.string.dashboard_today_usage),
                         style = MaterialTheme.typography.bodySmall,
                         color = Color.White.copy(alpha = 0.90f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                     )
                     Text(
@@ -644,6 +681,7 @@ private fun StatusCard(state: DashboardUiState, onToggleVpn: () -> Unit) {
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold,
                         color = Color.White,
+                        maxLines = 1,
                     )
                 }
                 Spacer(Modifier.height(8.dp))
@@ -652,7 +690,7 @@ private fun StatusCard(state: DashboardUiState, onToggleVpn: () -> Unit) {
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Icon(
-                        imageVector = Icons.Filled.Refresh,
+                        imageVector = Icons.Filled.DateRange,
                         contentDescription = null,
                         tint = Color.White.copy(alpha = 0.85f),
                         modifier = Modifier.size(18.dp),
@@ -662,6 +700,8 @@ private fun StatusCard(state: DashboardUiState, onToggleVpn: () -> Unit) {
                         text = stringResource(R.string.dashboard_cycle_usage),
                         style = MaterialTheme.typography.bodySmall,
                         color = Color.White.copy(alpha = 0.90f),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                     )
                     Text(
@@ -669,6 +709,7 @@ private fun StatusCard(state: DashboardUiState, onToggleVpn: () -> Unit) {
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold,
                         color = Color.White,
+                        maxLines = 1,
                     )
                 }
             }
@@ -729,17 +770,21 @@ private fun HeroSpeedColumn(
             )
         }
         Spacer(Modifier.width(8.dp))
-        Column {
+        Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelSmall,
                 color = Color.White.copy(alpha = 0.90f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
             Text(
                 text = value,
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold,
                 color = Color.White,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
     }
@@ -822,7 +867,7 @@ private fun SpeedSummaryTile(
         contentPadding = PaddingValues(14.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            IconBadge(imageVector = Icons.Filled.PlayArrow)
+            IconBadge(resId = R.drawable.ic_speed)
             Spacer(Modifier.width(8.dp))
             Text(
                 text = stringResource(R.string.dashboard_speed_limit_title),
@@ -875,7 +920,8 @@ private fun PackageSummaryTile(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val card = state.packages.firstOrNull()
+    // Same selection as the home-screen widget: the package that needs attention first.
+    val card = state.packages.minByOrNull { it.remainingPercent }
     val colors = statusColors
     NetpilotCard(
         modifier = modifier
@@ -884,7 +930,7 @@ private fun PackageSummaryTile(
         contentPadding = PaddingValues(14.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            IconBadge(imageVector = Icons.Filled.ShoppingCart)
+            IconBadge(resId = R.drawable.ic_packages)
             Spacer(Modifier.width(8.dp))
             Text(
                 text = stringResource(R.string.dashboard_packages_title),
@@ -921,7 +967,11 @@ private fun PackageSummaryTile(
             )
         } else {
             Text(
-                text = card.name,
+                text = if (state.packages.size > 1) {
+                    card.name + " " + stringResource(R.string.dashboard_packages_more, state.packages.size - 1)
+                } else {
+                    card.name
+                },
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold,
                 maxLines = 1,
@@ -938,6 +988,12 @@ private fun PackageSummaryTile(
                 fontWeight = if (card.exhausted) FontWeight.SemiBold else FontWeight.Normal,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.height(6.dp))
+            AnimatedProgressBar(
+                progress = card.usedPercent,
+                color = if (card.exhausted) colors.danger else MaterialTheme.colorScheme.primary,
+                height = 5.dp,
             )
         }
     }
@@ -998,7 +1054,7 @@ private fun TopAppsCard(
     NetpilotCard(modifier = Modifier.animateContentSize()) {
         SectionHeader(
             title = stringResource(R.string.dashboard_top_apps_title),
-            icon = Icons.Filled.Star,
+            iconRes = R.drawable.ic_monitor,
             trailing = {
                 TextButton(onClick = onOpenMonitor) {
                     Text(stringResource(R.string.dashboard_top_apps_view_all))
@@ -1009,7 +1065,7 @@ private fun TopAppsCard(
             Spacer(Modifier.height(10.dp))
             EmptyState(
                 text = stringResource(R.string.dashboard_top_apps_empty),
-                icon = Icons.AutoMirrored.Filled.List,
+                iconRes = R.drawable.ic_monitor,
             )
         } else {
             for (row in state.topApps) {

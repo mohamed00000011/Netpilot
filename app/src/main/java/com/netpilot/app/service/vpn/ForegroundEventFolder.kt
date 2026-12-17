@@ -68,4 +68,13 @@ object ForegroundEventFolder {
         }
         return false
     }
+
+    /**
+     * Secondary users/profiles (work profile, cloned apps) get UIDs of
+     * `userId * 100_000 + appId`, while `UsageStatsManager.queryEvents()` only reports the
+     * calling user's events. Their foreground state is therefore unobservable here.
+     */
+    fun isUnobservableProfileUid(uid: Int): Boolean = uid >= PER_USER_UID_RANGE
+
+    private const val PER_USER_UID_RANGE = 100_000
 }

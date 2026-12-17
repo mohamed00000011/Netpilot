@@ -64,6 +64,93 @@ class FirewallPolicyTest {
     }
 
     @Test
+    fun foregroundOverrideAllowsExplicitNetworkBlockOnlyWhileForeground() {
+        val blockedOnWifi = rule(allowWifi = false, allowMobile = true)
+        assertTrue(
+            FirewallPolicy.isAllowed(
+                FirewallMode.BLACKLIST, NetworkType.WIFI, blockedOnWifi,
+                isForeground = true, allowForegroundOverride = true,
+            ),
+        )
+        assertFalse(
+            FirewallPolicy.isAllowed(
+                FirewallMode.BLACKLIST, NetworkType.WIFI, blockedOnWifi,
+                isForeground = false, allowForegroundOverride = true,
+            ),
+        )
+        assertFalse(
+            FirewallPolicy.isAllowed(
+                FirewallMode.BLACKLIST, NetworkType.WIFI, blockedOnWifi,
+                isForeground = true, allowForegroundOverride = false,
+            ),
+        )
+    }
+
+    @Test
+    fun foregroundOverrideAlsoAppliesToWhitelistDefaultDeny() {
+        // No rule in whitelist mode: allowed only while foreground when the setting is on.
+        assertTrue(
+            FirewallPolicy.isAllowed(
+                FirewallMode.WHITELIST, NetworkType.WIFI, null,
+                isForeground = true, allowForegroundOverride = true,
+            ),
+        )
+        assertFalse(
+            FirewallPolicy.isAllowed(
+                FirewallMode.WHITELIST, NetworkType.WIFI, null,
+                isForeground = false, allowForegroundOverride = true,
+            ),
+        )
+        assertFalse(
+            FirewallPolicy.isAllowed(
+                FirewallMode.WHITELIST, NetworkType.WIFI, null,
+                isForeground = true, allowForegroundOverride = false,
+            ),
+        )
+        // Rule exists but the app was never whitelisted: same foreground rule.
+        val notWhitelisted = rule(whitelistAllowed = false, allowWifi = false)
+        assertTrue(
+            FirewallPolicy.isAllowed(
+                FirewallMode.WHITELIST, NetworkType.WIFI, notWhitelisted,
+                isForeground = true, allowForegroundOverride = true,
+            ),
+        )
+        assertFalse(
+            FirewallPolicy.isAllowed(
+                FirewallMode.WHITELIST, NetworkType.WIFI, notWhitelisted,
+                isForeground = false, allowForegroundOverride = true,
+            ),
+        )
+        // Whitelisted app explicitly blocked on this network: override applies in foreground.
+        val wifiOnly = rule(whitelistAllowed = true, allowWifi = true, allowMobile = false)
+        assertTrue(
+            FirewallPolicy.isAllowed(
+                FirewallMode.WHITELIST, NetworkType.MOBILE, wifiOnly,
+                isForeground = true, allowForegroundOverride = true,
+            ),
+        )
+        assertFalse(
+            FirewallPolicy.isAllowed(
+                FirewallMode.WHITELIST, NetworkType.MOBILE, wifiOnly,
+                isForeground = false, allowForegroundOverride = true,
+            ),
+        )
+    }
+
+    @Test
+    fun temporaryAllowedPackageBypassesItsBlockingRule() {
+        val blocked = rule(allowWifi = false, allowMobile = false)
+        assertFalse(FirewallPolicy.isAllowed(FirewallMode.BLACKLIST, NetworkType.WIFI, blocked, isForeground = false))
+        assertTrue(
+            FirewallPolicy.isAllowed(
+                FirewallMode.BLACKLIST, NetworkType.WIFI, blocked,
+                isForeground = false,
+                temporaryAllowedPackages = setOf(blocked.packageName),
+            ),
+        )
+    }
+
+    @Test
     fun systemExceptionsAreAlwaysAllowed() {
         val blocked = rule(allowWifi = false, allowMobile = false, blockBackground = true, whitelistAllowed = false)
         assertTrue(FirewallPolicy.isAllowed(FirewallMode.WHITELIST, NetworkType.WIFI, blocked, isForeground = false, isSystemException = true))
@@ -83,5 +170,25 @@ class FirewallPolicyTest {
                 ),
             )
         }
+    }
+
+    @Test
+    fun hasActiveBlockingIgnoresHarmlessAndExemptRules() {
+        assertFalse(FirewallPolicy.hasActiveBlocking(emptyList()))
+        // Defaults of a freshly created rule do not block anything.
+        assertFalse(FirewallPolicy.hasActiveBlocking(listOf(rule())))
+        // Exempt system packages never count, even when fully blocked.
+        assertFalse(
+            FirewallPolicy.hasActiveBlocking(
+                listOf(
+                    rule(packageName = "com.google.android.gms", allowWifi = false, allowMobile = false, blockBackground = true),
+                    rule(packageName = "com.android.systemui", allowWifi = false),
+                ),
+            ),
+        )
+        // Any real network block or background block on either network counts.
+        assertTrue(FirewallPolicy.hasActiveBlocking(listOf(rule(allowWifi = false))))
+        assertTrue(FirewallPolicy.hasActiveBlocking(listOf(rule(allowMobile = false))))
+        assertTrue(FirewallPolicy.hasActiveBlocking(listOf(rule(blockBackground = true))))
     }
 }

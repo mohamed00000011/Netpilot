@@ -15,9 +15,6 @@ class NetworkSpeedRuleRepositoryImpl(
     override fun observeRules(): Flow<List<NetworkSpeedRule>> =
         dao.observeAll().map { list -> list.map { it.toDomain() } }
 
-    override suspend fun getRules(): List<NetworkSpeedRule> =
-        dao.getAll().map { it.toDomain() }
-
     override suspend fun getRule(networkKey: String): NetworkSpeedRule? =
         dao.getByKey(networkKey)?.toDomain()
 

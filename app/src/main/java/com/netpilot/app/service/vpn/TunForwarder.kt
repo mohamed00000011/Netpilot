@@ -1,8 +1,8 @@
 package com.netpilot.app.service.vpn
 
+import com.netpilot.app.domain.engine.ReadIdleBackoff
 import com.netpilot.app.domain.engine.TcpFlowPolicy
 import com.netpilot.app.domain.engine.TunLoopPolicy
-import com.netpilot.app.domain.model.NetworkType
 import com.netpilot.app.service.vpn.packet.Icmp
 import com.netpilot.app.service.vpn.packet.IpParser
 import com.netpilot.app.service.vpn.packet.IpPacket
@@ -21,6 +21,7 @@ import java.net.StandardSocketOptions
 import java.nio.ByteBuffer
 import java.nio.channels.CancelledKeyException
 import java.nio.channels.DatagramChannel
+import java.nio.channels.NetworkChannel
 import java.nio.channels.SelectionKey
 import java.nio.channels.Selector
 import java.nio.channels.SocketChannel
@@ -43,7 +44,6 @@ class TunForwarder(
     private val evaluator: FirewallEvaluator,
     private val tracker: ForegroundAppTracker,
     private val trafficShaper: TrafficShaper = NoOpTrafficShaper,
-    private val onBlockedAttempt: (Int, String, NetworkType) -> Unit = { _, _, _ -> },
     private val isSpeedShapingExempt: (Int) -> Boolean = { false },
 ) {
 
@@ -134,11 +134,23 @@ class TunForwarder(
 
     private fun runReaderLoop() {
         val buffer = ByteArray(TUN_READ_BUFFER_BYTES)
+        // The TUN fd is non-blocking on Android, so a plain read() returns 0 when the queue is
+        // empty. Sleep with exponential backoff instead of spinning a full CPU core.
+        var idleSleepMs = ReadIdleBackoff.afterData()
         try {
             while (running.get()) {
                 val read = tunInput.read(buffer)
                 if (read < 0) break
-                if (read == 0) continue
+                if (read == 0) {
+                    try {
+                        Thread.sleep(idleSleepMs)
+                    } catch (_: InterruptedException) {
+                        if (!running.get()) break
+                    }
+                    idleSleepMs = ReadIdleBackoff.afterIdle(idleSleepMs)
+                    continue
+                }
+                idleSleepMs = ReadIdleBackoff.afterData()
                 val copy = buffer.copyOf(read)
                 if (!inbound.offer(copy)) {
                     // Bounded queue: drop if the selector cannot keep up.
@@ -248,9 +260,14 @@ class TunForwarder(
     /** Re-evaluates selector interest for every active session (selector thread only). */
     private fun refreshAllInterests() {
         for (session in tcpSessions.values) {
-            if (session.state != TcpState.CLOSED) updateTcpInterest(session)
+            if (session.state == TcpState.CLOSED) continue
+            // Live rate updates must also retune the kernel receive buffer of open sockets,
+            // otherwise a raised limit stays pinned to the old small window.
+            if (!isSpeedShapingExempt(session.uid)) applyRemoteReceiveBuffer(session.channel)
+            updateTcpInterest(session)
         }
         for (session in udpSessions.values) {
+            if (!isSpeedShapingExempt(session.uid)) applyRemoteReceiveBuffer(session.channel)
             updateUdpInterest(session)
         }
     }
@@ -400,7 +417,6 @@ class TunForwarder(
         }
         val allowed = evaluator.isAllowed(uid, IpProtocol.TCP, tcp.dstPort, nowMs)
         if (!allowed) {
-            reportBlockedAttempt(uid, nowMs)
             if (existing != null) {
                 abortTcpSession(existing, sendRst = true)
             } else {
@@ -473,6 +489,7 @@ class TunForwarder(
         try {
             channel.configureBlocking(false)
             channel.setOption(StandardSocketOptions.TCP_NODELAY, true)
+            if (!isSpeedShapingExempt(uid)) applyRemoteReceiveBuffer(channel)
             if (!protector.protect(channel.socket())) {
                 closeQuietly(channel)
                 Tcp.buildRstFor(ip, syn)?.let { enqueue(it) }
@@ -571,6 +588,7 @@ class TunForwarder(
             ack = session.expectedAppSeq,
             flags = TcpFlags.SYN or TcpFlags.ACK,
             window = advertisedWindowField(session, unscaled = true),
+            mss = session.mss,
             windowScale = if (session.wsNegotiated) session.ourScale else null,
         )
         enqueue(packet)
@@ -999,7 +1017,6 @@ class TunForwarder(
         }
         val allowed = evaluator.isAllowed(uid, IpProtocol.UDP, datagram.dstPort, nowMs)
         if (!allowed) {
-            reportBlockedAttempt(uid, nowMs)
             if (existing != null) {
                 closeUdpSession(existing)
                 udpSessions.remove(key)
@@ -1088,6 +1105,7 @@ class TunForwarder(
         }
         try {
             channel.configureBlocking(false)
+            if (!isSpeedShapingExempt(uid)) applyRemoteReceiveBuffer(channel)
             if (!protector.protect(channel.socket())) {
                 closeQuietly(channel)
                 return null
@@ -1295,15 +1313,6 @@ class TunForwarder(
 
     // ---------------------------------------------------------------- Utilities
 
-    private fun reportBlockedAttempt(uid: Int, nowMs: Long) {
-        val attempt = evaluator.blockedAttempt(uid, nowMs) ?: return
-        try {
-            onBlockedAttempt(attempt.uid, attempt.packageName, attempt.networkType)
-        } catch (_: RuntimeException) {
-            // A notification callback failure must never break packet processing.
-        }
-    }
-
     private fun advertisedWindowField(session: TcpSession, unscaled: Boolean = false): Int {
         val maxWindow = if (isSpeedShapingExempt(session.uid)) {
             RECEIVE_WINDOW_BYTES
@@ -1320,6 +1329,23 @@ class TunForwarder(
 
     private fun downloadBufferLimit(): Int =
         trafficShaper.downloadBufferBytes(MAX_DOWNLOAD_BUFFER).coerceAtLeast(MSS_IPV4)
+
+    private fun applyRemoteReceiveBuffer(channel: NetworkChannel) {
+        val size = trafficShaper.remoteReceiveBufferBytes()
+        if (size <= 0) return
+        try {
+            // A small receive buffer keeps the kernel from reading megabytes ahead of the
+            // shaper, which would let the physical interface exceed the configured limit.
+            // The effective buffer is roughly twice this value (the kernel doubles it) and
+            // may be clamped by net.core.rmem_max, so it bounds the read-ahead rather than
+            // matching the limit exactly.
+            channel.setOption(StandardSocketOptions.SO_RCVBUF, size)
+        } catch (_: IOException) {
+            // Keep the platform default.
+        } catch (_: RuntimeException) {
+            // Option unsupported on this socket: keep the platform default.
+        }
+    }
 
     private fun enqueue(packet: ByteArray) {
         if (!outbound.offer(packet)) {

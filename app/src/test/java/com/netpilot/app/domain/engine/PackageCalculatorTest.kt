@@ -276,4 +276,32 @@ class PackageCalculatorTest {
         assertEquals(tenTb - 1024L, tbForecast.remainingBytes)
         assertEquals(Int.MAX_VALUE, tbForecast.estimatedDaysLeft)
     }
+
+    @Test
+    fun dailyAverageAlignsCreationAndResetDownToBucketStart() {
+        val start = LocalDate.of(2026, 3, 1)
+        val dayStart = dayStartMs(start)
+        val hourMs = 60L * 60L * 1000L
+
+        // Created at 05:00 inside the 04:00..06:00 bucket; counting starts at 04:00.
+        val created = pkg(
+            trackedDeltaBytes = 44 * mb,
+            createdAt = dayStart + 5 * hourMs,
+        )
+        val createdForecast = PackageCalculator.calculate(created, dayStart + 48 * hourMs, utc)
+        // 44 hours elapsed (04:00 -> two days later at 00:00) => 24 MB/day.
+        assertEquals(24.0 * mb, createdForecast.dailyAvgBytesPerDay, 0.01)
+
+        // Manual reset at 05:00 is kept exact: counting starts at 05:00, not 04:00.
+        val reset = pkg(
+            trackedDeltaBytes = 20 * mb,
+            createdAt = dayStart - 5 * 86_400_000L,
+            cycleResetAt = dayStart + 5 * hourMs,
+        )
+        val resetForecast = PackageCalculator.calculate(reset, dayStart + 76 * hourMs, utc)
+        // 71 hours elapsed (05:00 -> three days later at 04:00) => 20 MB / 71h.
+        // The window is kept above one day because the calculator clamps the elapsed
+        // span to a minimum of one day for freshly created/reset packages.
+        assertEquals(20.0 * 24.0 / 71.0 * mb, resetForecast.dailyAvgBytesPerDay, 0.01)
+    }
 }

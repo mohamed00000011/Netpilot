@@ -16,13 +16,13 @@ com.netpilot.app
 │   ├── local/db/            # NetpilotDatabase (Room), Entities, DAOs
 │   ├── local/prefs/         # SettingsDataStore (إعدادات السرعة، الوضع العام، آخر مسح)
 │   ├── system/              # SystemUsageCollector, TrafficStatsSampler, AppCatalogProvider, NetworkStateProvider, PermissionHelper
-│   ├── update/              # AppUpdateManager, UpdateStateHolder
+│   ├── update/              # AppUpdateManager, UpdateStateHolder, TemporaryInstallerBypass
 │   └── repository/          # Implementations + TrafficSyncManager + NetworkSpeedCoordinator
 │
 ├── service/                 # خدمات أندرويد الخلفية
 │   ├── vpn/                 # NetpilotVpnService, TunForwarder, TokenBucketTrafficShaper, ForegroundAppTracker, ConnectionUidResolver
 │   ├── worker/              # TrafficSyncWorker (WorkManager كل 15 دقيقة + فحص الشذوذ + تنظيف الاحتفاظ)
-│   ├── receiver/            # BootReceiver, ScreenStateReceiver, PackageAddedReceiver, FirewallAlertActionReceiver, NewNetworkSpeedActionReceiver, WifiDropGuardActionReceiver
+│   ├── receiver/            # BootReceiver, ScreenStateReceiver, PackageAddedReceiver, NewNetworkSpeedActionReceiver, WifiDropGuardActionReceiver
 │   ├── tile/                # NetpilotTileService (Quick Settings Tile في شريط النظام)
 │   ├── widget/              # NetpilotWidgetProvider (ودجت الشاشة الرئيسية)
 │   └── notification/        # NotificationHelper (قنوات: vpn_status [MIN] و alerts [DEFAULT])

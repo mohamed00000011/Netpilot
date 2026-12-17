@@ -17,7 +17,6 @@ import com.netpilot.app.data.system.TrafficStatsSampler
 import com.netpilot.app.data.update.AppUpdateManager
 import com.netpilot.app.data.update.TemporaryInstallerBypass
 import com.netpilot.app.data.update.UpdateStateHolder
-import com.netpilot.app.domain.engine.BlockedAttemptAlertGate
 import com.netpilot.app.domain.repository.FirewallRepository
 import com.netpilot.app.domain.repository.NetworkSpeedRuleRepository
 import com.netpilot.app.domain.repository.PackageRepository
@@ -78,14 +77,11 @@ class AppContainer(context: Context) {
 
     val notificationHelper: NotificationHelper by lazy { NotificationHelper(appContext) }
 
-    val blockedAttemptAlertGate: BlockedAttemptAlertGate by lazy { BlockedAttemptAlertGate() }
-
     val usageRepository: UsageRepository by lazy { UsageRepositoryImpl(database) }
 
     val firewallRepository: FirewallRepository by lazy {
         FirewallRepositoryImpl(
             dao = database.firewallRuleDao(),
-            settingsRepository = settingsRepository,
             appCatalogProvider = appCatalogProvider,
         )
     }

@@ -1,5 +1,7 @@
 package com.netpilot.app.domain.model
 
+import com.netpilot.app.domain.engine.ByteTotals
+
 data class UsageSnapshotRecord(
     val bucketStart: Long,
     val packageName: String,
@@ -12,5 +14,7 @@ data class UsageSnapshotRecord(
     val txBackgroundBytes: Long = 0L,
 ) {
     val totalBytes: Long
-        get() = rxForegroundBytes + txForegroundBytes + rxBackgroundBytes + txBackgroundBytes
+        get() = ByteTotals.sumSaturated(
+            listOf(rxForegroundBytes, txForegroundBytes, rxBackgroundBytes, txBackgroundBytes),
+        )
 }

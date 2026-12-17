@@ -14,6 +14,7 @@ import com.netpilot.app.data.system.PermissionHelper
 import com.netpilot.app.domain.engine.AnomalyBaseline
 import com.netpilot.app.domain.engine.AnomalyDetector
 import com.netpilot.app.domain.engine.BucketWindowEstimator
+import com.netpilot.app.domain.engine.ByteTotals
 import com.netpilot.app.domain.engine.PackageAttribution
 import com.netpilot.app.domain.engine.PackageCalculator
 import com.netpilot.app.domain.engine.UsageAggregator
@@ -190,8 +191,14 @@ class TrafficSyncManager(
             BucketWindowEstimator.Row(
                 packageName = row.packageName,
                 bucketStart = row.bucketStart,
-                bytes = row.rxForegroundBytes + row.txForegroundBytes +
-                    row.rxBackgroundBytes + row.txBackgroundBytes,
+                bytes = ByteTotals.sumSaturated(
+                    listOf(
+                        row.rxForegroundBytes,
+                        row.txForegroundBytes,
+                        row.rxBackgroundBytes,
+                        row.txBackgroundBytes,
+                    ),
+                ),
             )
         }
         // Weighted split so whole buckets are never counted on either side of the boundary
@@ -216,10 +223,16 @@ class TrafficSyncManager(
                 lastAnomalyAlertAt = lastSeen.lastAnomalyAlertAt,
                 nowMs = nowMs,
             ) ?: continue
-            anomalyDao.insert(event.toEntity())
             val identity = appCatalogProvider.identityFor(packageName, uidByPackage[packageName] ?: 0)
-            if (notificationHelper.notifyAnomaly(identity.label, event, displayUnit)) {
-                lastSeenDao.setLastAnomalyAlertAt(packageName, nowMs)
+            // Record the event and start the 6-hour cooldown only after the notification is
+            // actually posted, matching package alerts. Without notification permission the
+            // same anomaly would otherwise be inserted again on every sync.
+            if (!notificationHelper.notifyAnomaly(identity.label, event, displayUnit)) continue
+            withContext(NonCancellable) {
+                database.withTransaction {
+                    anomalyDao.insert(event.toEntity())
+                    lastSeenDao.setLastAnomalyAlertAt(packageName, nowMs)
+                }
             }
         }
     }

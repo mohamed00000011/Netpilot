@@ -46,7 +46,7 @@
 ### د) استهلاك الـ Hotspot (نقطة الاتصال) والـ Tethering
 - على أجهزة أندرويد غير المروتة، حركة بيانات الأجهزة المتصلة بالـ Hotspot لا تمر عبر `VpnService` الخاص بالتطبيق، كما أن `NetworkStatsManager` يسجلها غالباً تحت `UID_TETHERING` (`-5`) في إجمالي الجهاز.
 - **القرار:** نعرض استهلاك الـ Tethering في قائمة المراقبة كعنصر مستقل إذا وُجد في `NetworkStatsManager`، ولا ندّعي إمكانية تحديد سرعته أو حجبه بدون روت.
-- **التنفيذ:** بعض الأجهزة تعيد التطبيقات في `queryDetails()` وتستبعد `UID_TETHERING` منها رغم وجوده في `querySummary()`. لذلك يقارن `SystemUsageCollector` دائماً بين نتيجتي الاستعلامين لنفس النافذة ويضيف الـ `UID` الغائبة فقط (بدون مضاعفة)، ويوزّع كل Bucket متقاطع من `NetworkStatsManager` بنسبة تداخله داخل `[startMs, nowMs)` على حاويات الساعتين الثابتة (`UsageSyncWindow.prorateToBuckets`) حتى لا تتضاعف بايتات الحاوية العابرة للحدود.
+- **التنفيذ:** بعض الأجهزة تعيد التطبيقات في `queryDetails()` وتستبعد `UID_TETHERING` منها أو تعيد جزءاً فقط من بايتاتها رغم وجود الإجمالي الحقيقي في `querySummary()`. لذلك يقارن `SystemUsageCollector` دائماً بين نتيجتي الاستعلامين لنفس النافذة (عبر `UsageSampleReconciler.reconcileDeficit`) ويضيف أي عجز `(summary - details)` لكل `UID` (سواء كان غائباً تماماً أو ناقصاً في `queryDetails()` مثل `-5`) بدون مضاعفة، ويوزّع كل Bucket متقاطع من `NetworkStatsManager` بنسبة تداخله داخل `[startMs, nowMs)` على حاويات الساعتين الثابتة (`UsageSyncWindow.prorateToBuckets`) حتى لا تتضاعف بايتات الحاوية العابرة للحدود. عند تقسيم النافذة إلى شرائح زمنية يُسقَّف مجموع عجز الشرائح لكل `UID` بسقف العجز الكلي من `querySummary()` (عبر `UsageSampleReconciler.applyDeficitBudget`) حتى لا يتجاوز المجموع العجز الحقيقي، وأي فشل أثناء قراءة ملخص شريحة يُرجع `null` فيُبطل نجاح النافذة ويُبقي مؤشر المزامنة لإعادة المحاولة بدل تقديم ملخص جزئي.
 
 ### هـ) تجنب مضاعفة عدّ الاستهلاك اللحظي (`Double Counting`) مع `VpnService`
 - على بعض إصدارات أندرويد، قد تشمل دالة `TrafficStats.getTotalRxBytes()` كلاً من الواجهة الفيزيائية (`wlan0`/`rmnet0`) وواجهة النفق (`tun0`) معاً، مما يضاعف رقم السرعة اللحظية.
@@ -76,7 +76,6 @@
 - **المستقبلات الثابتة (`Static Receivers` في المانيفست):**
   - `BootReceiver`: `android.intent.action.BOOT_COMPLETED`، `android.intent.action.QUICKBOOT_POWERON`، و`android.intent.action.MY_PACKAGE_REPLACED` (يتحقق برمجياً من قائمة الإجراءات المسموحة ويتجاهل أي Intent غير مصرح به).
   - `PackageAddedReceiver`: `android.intent.action.PACKAGE_ADDED` و`android.intent.action.PACKAGE_REMOVED` مع `<data android:scheme="package" />` (يتحقق من حالة الحزمة عبر `PackageManager` قبل التحديث أو الحذف).
-  - `FirewallAlertActionReceiver`: `android:exported="false"` بدون Intent Filter؛ يُستدعى صراحةً عبر `PendingIntent` من إشعار محاولة التطبيق المحظور فقط (v1.0.10).
   - `NewNetworkSpeedActionReceiver`: `android:exported="false"` بدون Intent Filter؛ لحفظ قاعدة «بدون حدود» من إشعار الشبكة الجديدة (v1.0.13).
   - `WifiDropGuardActionReceiver`: `android:exported="false"` بدون Intent Filter؛ لأزرار إشعار حارس انقطاع الواي فاي (v1.0.14).
 - **بلاط الإعدادات السريعة (`Quick Settings Tile` — v1.0.12):**

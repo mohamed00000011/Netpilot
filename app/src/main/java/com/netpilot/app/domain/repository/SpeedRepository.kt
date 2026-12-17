@@ -5,5 +5,4 @@ import kotlinx.coroutines.flow.Flow
 
 interface SpeedRepository {
     fun observePresets(): Flow<List<SpeedPreset>>
-    suspend fun getPresets(): List<SpeedPreset>
 }

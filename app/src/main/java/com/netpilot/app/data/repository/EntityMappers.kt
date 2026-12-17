@@ -1,7 +1,6 @@
 package com.netpilot.app.data.repository
 
 import com.netpilot.app.data.local.db.entities.AnomalyEventEntity
-import com.netpilot.app.data.local.db.entities.AppLastSeenEntity
 import com.netpilot.app.data.local.db.entities.DataPackageEntity
 import com.netpilot.app.data.local.db.entities.FirewallRuleEntity
 import com.netpilot.app.data.local.db.entities.UsageSnapshotEntity
@@ -104,8 +103,6 @@ fun AnomalyEvent.toEntity(): AnomalyEventEntity = AnomalyEventEntity(
     baselineHourlyAvgBytes = baselineHourlyAvgBytes,
     ratio = ratio,
 )
-
-fun AppLastSeenEntity.toDomainLastConnectedAt(): Long = lastConnectedAt
 
 private fun parseThresholds(raw: String): List<Int> =
     raw.split(",").mapNotNull { it.trim().toIntOrNull() }

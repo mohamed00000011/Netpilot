@@ -227,6 +227,89 @@ class FirewallUidPolicyTest {
     }
 
     @Test
+    fun sharedUidWithDefaultExemptPackageStaysAllowedInWhitelist() {
+        val packages = listOf("com.google.android.gms", "com.google.android.gsf")
+        assertTrue(
+            FirewallUidPolicy.isAllowed(
+                FirewallMode.WHITELIST,
+                NetworkType.WIFI,
+                uid = 10_050,
+                packagesForUid = packages,
+                rulesByPackage = emptyMap(),
+                isForeground = false,
+                protocol = 6,
+                dstPort = 443,
+            ),
+        )
+    }
+
+    @Test
+    fun temporaryAllowedPackageIsAllowedForWholeUid() {
+        val rules = mapOf("com.example.app" to rule("com.example.app", allowWifi = false))
+        assertTrue(
+            FirewallUidPolicy.isAllowed(
+                FirewallMode.BLACKLIST, NetworkType.WIFI, 10_100, listOf("com.example.app"), rules,
+                isForeground = false, protocol = 6, dstPort = 443,
+                temporaryAllowedPackages = setOf("com.example.app"),
+            ),
+        )
+    }
+
+    @Test
+    fun foregroundOverrideAppliesToExplicitNetworkBlockOnly() {
+        val rules = mapOf("com.example.app" to rule("com.example.app", allowWifi = false))
+        assertTrue(
+            FirewallUidPolicy.isAllowed(
+                FirewallMode.BLACKLIST, NetworkType.WIFI, 10_100, listOf("com.example.app"), rules,
+                isForeground = true, protocol = 6, dstPort = 443, allowForegroundOverride = true,
+            ),
+        )
+        assertFalse(
+            FirewallUidPolicy.isAllowed(
+                FirewallMode.BLACKLIST, NetworkType.WIFI, 10_100, listOf("com.example.app"), rules,
+                isForeground = false, protocol = 6, dstPort = 443, allowForegroundOverride = true,
+            ),
+        )
+    }
+
+    @Test
+    fun foregroundOverrideAppliesToWhitelistedAppBlockedOnNetwork() {
+        val rules = mapOf(
+            "com.example.app" to rule(
+                "com.example.app",
+                whitelistAllowed = true,
+                allowWifi = true,
+                allowMobile = false,
+            ),
+        )
+        assertTrue(
+            FirewallUidPolicy.isAllowed(
+                FirewallMode.WHITELIST, NetworkType.MOBILE, 10_100, listOf("com.example.app"), rules,
+                isForeground = true, protocol = 6, dstPort = 443, allowForegroundOverride = true,
+            ),
+        )
+        assertFalse(
+            FirewallUidPolicy.isAllowed(
+                FirewallMode.WHITELIST, NetworkType.MOBILE, 10_100, listOf("com.example.app"), rules,
+                isForeground = false, protocol = 6, dstPort = 443, allowForegroundOverride = true,
+            ),
+        )
+        // Default-deny (no rule) follows the same foreground rule when the setting is on.
+        assertTrue(
+            FirewallUidPolicy.isAllowed(
+                FirewallMode.WHITELIST, NetworkType.WIFI, 10_100, listOf("com.example.app"), emptyMap(),
+                isForeground = true, protocol = 6, dstPort = 443, allowForegroundOverride = true,
+            ),
+        )
+        assertFalse(
+            FirewallUidPolicy.isAllowed(
+                FirewallMode.WHITELIST, NetworkType.WIFI, 10_100, listOf("com.example.app"), emptyMap(),
+                isForeground = false, protocol = 6, dstPort = 443, allowForegroundOverride = true,
+            ),
+        )
+    }
+
+    @Test
     fun sharedUidAllowsOnlyWhenEveryPackageIsAllowed() {
         val packages = listOf("com.shared.a", "com.shared.b")
         val rules = mapOf(

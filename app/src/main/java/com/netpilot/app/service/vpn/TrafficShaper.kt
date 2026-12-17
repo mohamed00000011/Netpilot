@@ -40,6 +40,12 @@ interface TrafficShaper {
 
     /** Advertised TCP receive window towards the app (controls app upload rate). */
     fun advertisedReceiveWindowBytes(defaultBytes: Int): Int = defaultBytes
+
+    /**
+     * SO_RCVBUF to request on outbound sockets so the kernel cannot read far ahead of the
+     * shaper, or 0 to keep the platform default (docs/05-vpn-engine.md §2).
+     */
+    fun remoteReceiveBufferBytes(): Int = 0
 }
 
 object NoOpTrafficShaper : TrafficShaper {

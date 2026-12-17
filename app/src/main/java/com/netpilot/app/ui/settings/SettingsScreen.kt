@@ -3,6 +3,7 @@ package com.netpilot.app.ui.settings
 import android.Manifest
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.annotation.DrawableRes
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
@@ -13,6 +14,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -24,7 +26,6 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Info
@@ -32,7 +33,6 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -41,6 +41,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Switch
@@ -58,6 +59,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -98,7 +100,9 @@ fun SettingsScreen(onBack: () -> Unit) {
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
-    ) { }
+    ) {
+        viewModel.onScreenResumed()
+    }
 
     val ensureNotificationPermission: () -> Unit = {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -124,7 +128,7 @@ fun SettingsScreen(onBack: () -> Unit) {
             try {
                 snackbarHostState.showSnackbar(messageText)
             } finally {
-                viewModel.consumeMessage()
+                viewModel.consumeMessage(state.messageRes)
             }
         }
     }
@@ -159,7 +163,13 @@ fun SettingsScreen(onBack: () -> Unit) {
                     checked = state.autoStartOnBoot,
                     onCheckedChange = viewModel::setAutoStartOnBoot,
                 )
-                TextButton(onClick = { PermissionHelper.openVpnSettings(context) }) {
+                OutlinedButton(onClick = { PermissionHelper.openVpnSettings(context) }) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_shield),
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
                     Text(stringResource(R.string.settings_always_on_vpn))
                 }
             }
@@ -175,7 +185,13 @@ fun SettingsScreen(onBack: () -> Unit) {
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.warning,
                     )
-                    TextButton(onClick = { PermissionHelper.openNotificationSettings(context) }) {
+                    Button(onClick = { PermissionHelper.openNotificationSettings(context) }) {
+                        Icon(
+                            imageVector = Icons.Filled.Notifications,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
                         Text(stringResource(R.string.settings_update_open_settings))
                     }
                 }
@@ -196,13 +212,33 @@ fun SettingsScreen(onBack: () -> Unit) {
                     },
                 )
                 SwitchRow(
-                    title = stringResource(R.string.settings_blocked_attempt_alerts),
-                    checked = state.blockedAttemptAlertsEnabled,
-                    onCheckedChange = { enabled ->
-                        if (enabled) ensureNotificationPermission()
-                        viewModel.setBlockedAttemptAlertsEnabled(enabled)
-                    },
+                    title = stringResource(R.string.settings_foreground_override),
+                    checked = state.foregroundOverrideEnabled,
+                    onCheckedChange = viewModel::setForegroundOverrideEnabled,
                 )
+                Text(
+                    text = stringResource(R.string.settings_foreground_override_desc),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (state.foregroundOverrideEnabled && !state.hasUsageAccess) {
+                    Text(
+                        text = stringResource(R.string.settings_foreground_override_usage_hint),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                    OutlinedButton(
+                        onClick = { PermissionHelper.openUsageAccessSettings(context) },
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Lock,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(stringResource(R.string.settings_foreground_override_usage_open))
+                    }
+                }
                 SwitchRow(
                     title = stringResource(R.string.settings_wifi_drop_guard),
                     checked = state.wifiDropGuardEnabled,
@@ -227,7 +263,7 @@ fun SettingsScreen(onBack: () -> Unit) {
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                TextButton(
+                OutlinedButton(
                     onClick = {
                         PermissionHelper.openNotificationChannelSettings(
                             context,
@@ -235,12 +271,18 @@ fun SettingsScreen(onBack: () -> Unit) {
                         )
                     },
                 ) {
+                    Icon(
+                        imageVector = Icons.Filled.Notifications,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
                     Text(stringResource(R.string.settings_hide_vpn_notification))
                 }
             }
 
             SettingsSection(
-                icon = Icons.AutoMirrored.Filled.List,
+                iconRes = R.drawable.ic_data_units,
                 title = stringResource(R.string.settings_display_unit_title),
             ) {
                 Row(
@@ -267,7 +309,7 @@ fun SettingsScreen(onBack: () -> Unit) {
             }
 
             SettingsSection(
-                icon = Icons.Filled.Settings,
+                iconRes = R.drawable.ic_battery,
                 title = stringResource(R.string.settings_battery_title),
             ) {
                 val optimized = state.ignoringBatteryOptimizations
@@ -298,7 +340,7 @@ fun SettingsScreen(onBack: () -> Unit) {
                 Spacer(Modifier.height(10.dp))
                 Button(onClick = { PermissionHelper.openBatteryOptimizationSettings(context) }) {
                     Icon(
-                        imageVector = Icons.Filled.Settings,
+                        painter = painterResource(R.drawable.ic_battery),
                         contentDescription = null,
                         modifier = Modifier.size(16.dp),
                     )
@@ -437,7 +479,7 @@ fun SettingsScreen(onBack: () -> Unit) {
                                 }
                                 Button(onClick = viewModel::downloadAndInstallUpdate) {
                                     Icon(
-                                        imageVector = Icons.Filled.Refresh,
+                                        painter = painterResource(R.drawable.ic_download),
                                         contentDescription = null,
                                         modifier = Modifier.size(16.dp),
                                     )
@@ -536,14 +578,16 @@ fun SettingsScreen(onBack: () -> Unit) {
 
 @Composable
 private fun SettingsSection(
-    icon: ImageVector,
     title: String,
+    icon: ImageVector? = null,
+    @DrawableRes iconRes: Int? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     NetpilotCard(modifier = Modifier.animateContentSize()) {
         SectionHeader(
             title = title,
             icon = icon,
+            iconRes = iconRes,
         )
         Spacer(Modifier.height(6.dp))
         content()
@@ -564,6 +608,7 @@ private fun SwitchRow(
                 role = Role.Switch,
                 onValueChange = onCheckedChange,
             )
+            .defaultMinSize(minHeight = 48.dp)
             .padding(vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {

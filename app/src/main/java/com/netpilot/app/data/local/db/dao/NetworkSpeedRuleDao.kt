@@ -13,9 +13,6 @@ interface NetworkSpeedRuleDao {
     @Query("SELECT * FROM network_speed_rules ORDER BY updatedAt DESC")
     fun observeAll(): Flow<List<NetworkSpeedRuleEntity>>
 
-    @Query("SELECT * FROM network_speed_rules ORDER BY updatedAt DESC")
-    suspend fun getAll(): List<NetworkSpeedRuleEntity>
-
     @Query("SELECT * FROM network_speed_rules WHERE networkKey = :networkKey LIMIT 1")
     suspend fun getByKey(networkKey: String): NetworkSpeedRuleEntity?
 

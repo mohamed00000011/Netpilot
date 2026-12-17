@@ -1,5 +1,6 @@
 package com.netpilot.app.domain.engine
 
+import com.netpilot.app.domain.model.AppUsageSummary
 import com.netpilot.app.domain.model.DataPackage
 import com.netpilot.app.domain.model.DisplayUnit
 import com.netpilot.app.domain.model.NetworkType
@@ -138,6 +139,24 @@ class WidgetSummaryFormatterTest {
     }
 
     @Test
+    fun deviceTodayBytesExcludesAggregateRowAndSaturates() {
+        val summaries = listOf(
+            AppUsageSummary(packageName = "uid:-1", uid = -1, rxBytes = Long.MAX_VALUE, txBytes = Long.MAX_VALUE),
+            AppUsageSummary(packageName = "a", uid = 1, rxBytes = Long.MAX_VALUE - 5L, txBytes = 10L),
+            AppUsageSummary(packageName = "b", uid = 2, rxBytes = 20L, txBytes = 30L),
+        )
+
+        assertEquals(Long.MAX_VALUE, WidgetSummaryFormatter.deviceTodayBytes(summaries))
+        assertEquals(
+            100L,
+            WidgetSummaryFormatter.deviceTodayBytes(
+                summaries.drop(1).map { it.copy(rxBytes = 20L, txBytes = 30L) },
+            ),
+        )
+        assertEquals(0L, WidgetSummaryFormatter.deviceTodayBytes(emptyList()))
+    }
+
+    @Test
     fun zeroLimitPackageReportsZeroPercentRemainingNotOneHundred() {
         val zeroLimit = DataPackage(
             id = 5L,
@@ -159,5 +178,29 @@ class WidgetSummaryFormatterTest {
         )
         assertEquals(0, result.primaryPackageRemainingPercent)
         assertEquals("باقة صفرية: انتهت (0%)", result.packageSummaryText)
+    }
+
+    @Test
+    fun neverReportsExhaustedWhileBytesRemain() {
+        val almostFull = DataPackage(
+            id = 6L,
+            name = "باقة شبه ممتلئة",
+            networkType = NetworkType.MOBILE,
+            limitBytes = 1_000_000L,
+            trackedDeltaBytes = 999_600L, // 99.96% used -> 0.04% remaining rounds to 0
+            cycleStartDay = 1,
+            isActive = true,
+            createdAt = nowMs - 86_400_000L,
+        )
+        val result = WidgetSummaryFormatter.format(
+            vpnRunning = false,
+            todayTotalBytes = 0L,
+            displayUnit = DisplayUnit.AUTO,
+            activePackages = listOf(almostFull),
+            nowMs = nowMs,
+            zoneId = zone,
+        )
+        assertEquals(1, result.primaryPackageRemainingPercent)
+        assertEquals("باقة شبه ممتلئة: متبقي 1%", result.packageSummaryText)
     }
 }

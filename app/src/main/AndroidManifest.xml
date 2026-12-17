@@ -107,11 +107,6 @@
         </receiver>
 
         <receiver
-            android:name=".service.receiver.FirewallAlertActionReceiver"
-            android:enabled="true"
-            android:exported="false" />
-
-        <receiver
             android:name=".service.receiver.NewNetworkSpeedActionReceiver"
             android:enabled="true"
             android:exported="false" />

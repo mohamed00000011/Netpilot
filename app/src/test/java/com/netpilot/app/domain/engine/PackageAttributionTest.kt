@@ -133,21 +133,23 @@ class PackageAttributionTest {
     }
 
     @Test
-    fun bucketBeforeAlignedResetIsExcludedAndResetBucketIsCountedFully() {
+    fun bucketStraddlingManualResetIsWeightedFromTheResetMoment() {
         val bucketMs = UsageAggregator.DEFAULT_BUCKET_MS
         val wifi = pkg(NetworkType.WIFI, createdAt = 0L)
         val records = listOf(
             record(NetworkType.WIFI, bucketStart = 1L * bucketMs, rx = 500, tx = 0),
             record(NetworkType.WIFI, bucketStart = 2L * bucketMs, rx = 200, tx = 50),
         )
+        // Reset halfway through the 2-hour bucket: only the half after the reset counts,
+        // so the counter restarts near zero instead of jumping back to the old value.
         val total = PackageAttribution.sumBytes(
             pkg = wifi,
             records = records,
             cycleStartMs = 0L,
             nowMs = 4L * bucketMs,
-            cycleResetAt = 2L * bucketMs + 1234L,
+            cycleResetAt = 2L * bucketMs + bucketMs / 2,
         )
-        assertEquals(250L, total)
+        assertEquals(125L, total)
     }
 
     @Test

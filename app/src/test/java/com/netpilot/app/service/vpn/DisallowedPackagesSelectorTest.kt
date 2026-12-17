@@ -124,6 +124,24 @@ class DisallowedPackagesSelectorTest {
     }
 
     @Test
+    fun whitelistBypassesTunnelForSharedUidWithDefaultExemptPackage() {
+        val google = listOf(
+            FirewallAppInfo("com.google.android.gms", 10_050, "GMS", true),
+            FirewallAppInfo("com.google.android.gsf", 10_050, "GSF", true),
+        )
+        val result = DisallowedPackagesSelector.select(
+            installedApps = google,
+            rules = emptyList(),
+            mode = FirewallMode.WHITELIST,
+            networkType = NetworkType.WIFI,
+            speedLimitEnabled = false,
+            selfPackage = self,
+        )
+        assertTrue("com.google.android.gms" in result)
+        assertTrue("com.google.android.gsf" in result)
+    }
+
+    @Test
     fun sharedUidNeedsAllPackagesAllowedToBypassTunnel() {
         val shared = listOf(
             FirewallAppInfo("com.shared.a", 10_300, "A", false),

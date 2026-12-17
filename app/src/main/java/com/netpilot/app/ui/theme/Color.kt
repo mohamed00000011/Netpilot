@@ -38,8 +38,8 @@ val HeroGradientEnd = Color(0xFF0B6E99)
 val HeroBorder = Color(0xFF2DD4BF)
 
 // Text/icons placed on the always-dark hero card, readable in both themes (>= 4.5:1 over HeroGradientEnd).
-val HeroSuccessText = Color(0xFF9BF6CE)
-val HeroWarningText = Color(0xFFFFD08A)
+val HeroSuccessText = Color(0xFFA8FFDA)
+val HeroWarningText = Color(0xFFFFE9C7)
 val HeroStopContainer = Color(0xFFFFE1E1)
 val HeroStopContent = Color(0xFF8B1A1A)
 
@@ -59,7 +59,7 @@ val LightStatusColors = StatusColors(
     success = Color(0xFF0A7C53),
     successContainer = Color(0xFFD7F5E8),
     onSuccessContainer = Color(0xFF053A27),
-    warning = Color(0xFFA86300),
+    warning = Color(0xFF965A00),
     warningContainer = Color(0xFFFFEFD2),
     onWarningContainer = Color(0xFF452800),
     danger = Color(0xFFC62828),

@@ -15,14 +15,8 @@ interface AppLastSeenDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertAll(entries: List<AppLastSeenEntity>)
 
-    @Query("SELECT * FROM app_last_seen WHERE packageName = :packageName")
-    suspend fun get(packageName: String): AppLastSeenEntity?
-
     @Query("SELECT * FROM app_last_seen")
     suspend fun getAll(): List<AppLastSeenEntity>
-
-    @Query("SELECT lastAnomalyAlertAt FROM app_last_seen WHERE packageName = :packageName")
-    suspend fun getLastAnomalyAlertAt(packageName: String): Long?
 
     @Query("UPDATE app_last_seen SET lastAnomalyAlertAt = :timestampMs WHERE packageName = :packageName")
     suspend fun setLastAnomalyAlertAt(packageName: String, timestampMs: Long?)

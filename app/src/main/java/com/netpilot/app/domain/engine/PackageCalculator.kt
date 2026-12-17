@@ -47,7 +47,11 @@ object PackageCalculator {
         val today = Instant.ofEpochMilli(nowMs).atZone(zoneId).toLocalDate()
         val (cycleStartDate, cycleEndDate) = currentCycle(today, pkg.cycleStartDay)
         val cycleStartMs = cycleStartDate.atStartOfDay(zoneId).toInstant().toEpochMilli()
-        val effectiveStartMs = maxOf(cycleStartMs, pkg.cycleResetAt ?: 0L, pkg.createdAt)
+        val effectiveStartMs = PackageAttribution.effectiveStartMs(
+            cycleStartMs = cycleStartMs,
+            cycleResetAt = pkg.cycleResetAt,
+            createdAt = pkg.createdAt,
+        )
 
         val isFirstCycleWithInitial =
             pkg.initialUsedBytes > 0L && pkg.createdAt >= cycleStartMs && pkg.cycleResetAt == null

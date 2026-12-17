@@ -73,10 +73,10 @@ object UsageWindowAggregator {
             val txFg = row.txForegroundBytes.coerceAtLeast(0L)
             val rxBg = row.rxBackgroundBytes.coerceAtLeast(0L)
             val txBg = row.txBackgroundBytes.coerceAtLeast(0L)
-            val rx = weight(safeAdd(rxFg, rxBg), overlap, span)
-            val tx = weight(safeAdd(txFg, txBg), overlap, span)
-            val foreground = weight(safeAdd(rxFg, txFg), overlap, span)
-            val background = weight(safeAdd(rxBg, txBg), overlap, span)
+            val rx = weight(ByteTotals.addSaturated(rxFg, rxBg), overlap, span)
+            val tx = weight(ByteTotals.addSaturated(txFg, txBg), overlap, span)
+            val foreground = weight(ByteTotals.addSaturated(rxFg, txFg), overlap, span)
+            val background = weight(ByteTotals.addSaturated(rxBg, txBg), overlap, span)
             if (rx == 0L && tx == 0L && foreground == 0L && background == 0L) continue
 
             val acc = totals[row.packageName]
@@ -89,10 +89,10 @@ object UsageWindowAggregator {
                 }
             } else {
                 if (row.uid < acc.uid) acc.uid = row.uid
-                acc.rx = safeAdd(acc.rx, rx)
-                acc.tx = safeAdd(acc.tx, tx)
-                acc.foreground = safeAdd(acc.foreground, foreground)
-                acc.background = safeAdd(acc.background, background)
+                acc.rx = ByteTotals.addSaturated(acc.rx, rx)
+                acc.tx = ByteTotals.addSaturated(acc.tx, tx)
+                acc.foreground = ByteTotals.addSaturated(acc.foreground, foreground)
+                acc.background = ByteTotals.addSaturated(acc.background, background)
             }
         }
         return totals.map { (packageName, acc) ->
@@ -113,7 +113,4 @@ object UsageWindowAggregator {
         if (overlap >= span) return bytes
         return (bytes.toDouble() * overlap.toDouble() / span.toDouble()).roundToLong()
     }
-
-    private fun safeAdd(a: Long, b: Long): Long =
-        if (a > Long.MAX_VALUE - b) Long.MAX_VALUE else a + b
 }

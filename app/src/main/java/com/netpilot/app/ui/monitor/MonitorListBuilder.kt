@@ -1,5 +1,6 @@
 package com.netpilot.app.ui.monitor
 
+import com.netpilot.app.domain.engine.ByteTotals
 import com.netpilot.app.domain.model.AppCategory
 
 /**
@@ -15,23 +16,17 @@ data class MonitorEntryInput(
     val txBytes: Long,
     val foregroundBytes: Long,
     val backgroundBytes: Long,
-    val lastConnectedAt: Long?,
     val hasAnomaly: Boolean,
     val uid: Int = 0,
     val isCloned: Boolean = false,
     val category: AppCategory = AppCategory.OTHER,
 ) {
     val totalBytes: Long
-        get() = if (rxBytes > Long.MAX_VALUE - txBytes) Long.MAX_VALUE else rxBytes + txBytes
+        get() = ByteTotals.addSaturated(rxBytes, txBytes)
 }
 
-data class MonitorListItem(
-    val input: MonitorEntryInput,
-    val progress: Float,
-)
-
 data class MonitorListResult(
-    val items: List<MonitorListItem>,
+    val items: List<MonitorEntryInput>,
     val totalRxBytes: Long,
     val totalTxBytes: Long,
     val totalBytes: Long,
@@ -53,19 +48,18 @@ object MonitorListBuilder {
                     label = existing.label.ifBlank { input.label },
                     isSystemApp = existing.isSystemApp || input.isSystemApp,
                     isDeleted = existing.isDeleted || input.isDeleted,
-                    rxBytes = safeAdd(existing.rxBytes, input.rxBytes),
-                    txBytes = safeAdd(existing.txBytes, input.txBytes),
-                    foregroundBytes = safeAdd(existing.foregroundBytes, input.foregroundBytes),
-                    backgroundBytes = safeAdd(existing.backgroundBytes, input.backgroundBytes),
-                    lastConnectedAt = maxOfNullable(existing.lastConnectedAt, input.lastConnectedAt),
+                    rxBytes = ByteTotals.addSaturated(existing.rxBytes, input.rxBytes),
+                    txBytes = ByteTotals.addSaturated(existing.txBytes, input.txBytes),
+                    foregroundBytes = ByteTotals.addSaturated(existing.foregroundBytes, input.foregroundBytes),
+                    backgroundBytes = ByteTotals.addSaturated(existing.backgroundBytes, input.backgroundBytes),
                     hasAnomaly = existing.hasAnomaly || input.hasAnomaly,
                     isCloned = existing.isCloned || input.isCloned,
                 )
             }
         }
         val visibleInputs = merged.values.toList()
-        val totalRx = visibleInputs.fold(0L) { acc, input -> safeAdd(acc, input.rxBytes) }
-        val totalTx = visibleInputs.fold(0L) { acc, input -> safeAdd(acc, input.txBytes) }
+        val totalRx = visibleInputs.fold(0L) { acc, input -> ByteTotals.addSaturated(acc, input.rxBytes) }
+        val totalTx = visibleInputs.fold(0L) { acc, input -> ByteTotals.addSaturated(acc, input.txBytes) }
         val needle = query.trim()
         val filtered = if (needle.isEmpty()) {
             visibleInputs
@@ -76,25 +70,11 @@ object MonitorListBuilder {
             compareByDescending<MonitorEntryInput> { it.totalBytes }
                 .thenBy { it.label.lowercase() },
         )
-        val maxTotal = sorted.maxOfOrNull { it.totalBytes } ?: 0L
-        val items = sorted.map { entry ->
-            val progress = if (maxTotal > 0L) entry.totalBytes.toFloat() / maxTotal.toFloat() else 0f
-            MonitorListItem(input = entry, progress = progress)
-        }
         return MonitorListResult(
-            items = items,
+            items = sorted,
             totalRxBytes = totalRx,
             totalTxBytes = totalTx,
-            totalBytes = safeAdd(totalRx, totalTx),
+            totalBytes = ByteTotals.addSaturated(totalRx, totalTx),
         )
     }
-
-    private fun maxOfNullable(a: Long?, b: Long?): Long? = when {
-        a == null -> b
-        b == null -> a
-        else -> maxOf(a, b)
-    }
-
-    private fun safeAdd(a: Long, b: Long): Long =
-        if (a > Long.MAX_VALUE - b) Long.MAX_VALUE else a + b
 }

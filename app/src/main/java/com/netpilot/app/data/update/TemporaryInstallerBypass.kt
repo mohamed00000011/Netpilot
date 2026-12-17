@@ -206,7 +206,7 @@ class TemporaryInstallerBypass(
             try {
                 val probe = Intent(Intent.ACTION_VIEW).apply {
                     setDataAndType(
-                        Uri.parse("content://com.netpilot.app.fileprovider/updates/netpilot-update.apk"),
+                        Uri.parse("content://${context.packageName}.fileprovider/updates/netpilot-update.apk"),
                         "application/vnd.android.package-archive",
                     )
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)

@@ -4,6 +4,7 @@ import com.netpilot.app.data.local.db.dao.PackageAlertLogDao
 import com.netpilot.app.data.local.db.entities.PackageAlertLogEntity
 import com.netpilot.app.domain.engine.PackageCalculator
 import com.netpilot.app.domain.model.DataPackage
+import kotlin.math.roundToLong
 
 /**
  * Evaluates package alert thresholds and records each triggered threshold once per
@@ -43,9 +44,12 @@ class PackageAlertEvaluator(
             .distinct()
             .sorted()
         val alerted = alertLogDao.getAlertedThresholds(pkg.id, forecast.cycleKey).toSet()
+        // The packages screen shows the rounded percentage, so the alert must fire on the
+        // same number the user sees (79.6% is displayed as 80%).
+        val displayedPercent = forecast.usedPercent.roundToLong()
         val triggers = ArrayList<Trigger>()
         for (threshold in thresholds) {
-            if (forecast.usedPercent + EPSILON < threshold.toDouble()) continue
+            if (displayedPercent < threshold.toLong()) continue
             if (threshold in alerted) continue
             val rowId = try {
                 alertLogDao.insert(
@@ -75,9 +79,5 @@ class PackageAlertEvaluator(
             }
         }
         return triggers
-    }
-
-    private companion object {
-        const val EPSILON = 1e-6
     }
 }

@@ -1,6 +1,9 @@
 package com.netpilot.app.ui.dashboard
 
+import com.netpilot.app.domain.engine.ByteTotals
 import com.netpilot.app.domain.engine.PackageCalculator
+import com.netpilot.app.domain.engine.PackagePriority
+import com.netpilot.app.domain.model.AppUsageSummary
 import com.netpilot.app.domain.model.DataPackage
 import java.time.ZoneId
 
@@ -17,7 +20,7 @@ data class DashboardAppEntry(
     val txBytes: Long,
 ) {
     val totalBytes: Long
-        get() = rxBytes + txBytes
+        get() = ByteTotals.addSaturated(rxBytes, txBytes)
 }
 
 data class DashboardTopApp(
@@ -32,6 +35,7 @@ data class DashboardPackageCard(
     val limitBytes: Long,
     val remainingBytes: Long,
     val usedPercent: Float,
+    val remainingPercent: Int,
     val estimatedDaysLeft: Int?,
     val willLastUntilRenewal: Boolean,
 ) {
@@ -94,6 +98,11 @@ object DashboardSummaryBuilder {
                 limitBytes = pkg.limitBytes,
                 remainingBytes = forecast.remainingBytes,
                 usedPercent = (forecast.usedPercent / 100.0).coerceIn(0.0, 1.0).toFloat(),
+                remainingPercent = PackagePriority.remainingPercent(
+                    limitBytes = pkg.limitBytes,
+                    remainingBytes = forecast.remainingBytes,
+                    usedPercent = forecast.usedPercent,
+                ),
                 estimatedDaysLeft = forecast.estimatedDaysLeft,
                 willLastUntilRenewal = forecast.willLastUntilRenewal,
             )
@@ -109,13 +118,16 @@ object DashboardSummaryBuilder {
         uploadKbps = uploadKbps.coerceAtLeast(0),
     )
 
-    /** Total current-cycle usage for all active package cards (0 when none). */
-    fun cycleUsageTotal(cards: List<DashboardPackageCard>): Long {
-        var total = 0L
-        for (card in cards) {
-            val used = card.usedBytes.coerceAtLeast(0L)
-            total = if (total > Long.MAX_VALUE - used) Long.MAX_VALUE else total + used
-        }
-        return total
-    }
+    /**
+     * Device-wide bytes for the current cycle window. It mirrors the Monitor
+     * `CURRENT_CYCLE` total exactly: the aggregate `uid:-1` row is excluded and additions
+     * saturate instead of overflowing.
+     */
+    fun deviceTotalBytes(summaries: List<AppUsageSummary>): Long = ByteTotals.sumSaturated(
+        summaries
+            .asSequence()
+            .filter { it.packageName != UID_ALL_KEY }
+            .map { ByteTotals.addSaturated(it.rxBytes, it.txBytes) }
+            .toList(),
+    )
 }

@@ -45,6 +45,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -91,6 +93,10 @@ object IconBadgeDefaults {
     val SectionIconSize: Dp = 15.dp
     val AppIconSize: Dp = 40.dp
     val AppIconCorner: Dp = 11.dp
+
+    /** Compact app-row icon used by the monitoring and firewall lists. */
+    val CompactAppIconSize: Dp = 28.dp
+    val CompactAppIconCorner: Dp = 9.dp
 }
 
 /** Unified screen header used by all six screens (same badge, title weight and spacing). */
@@ -136,7 +142,9 @@ fun ScreenHeader(
             color = MaterialTheme.colorScheme.onBackground,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
+            modifier = Modifier
+                .weight(1f)
+                .semantics { heading() },
         )
         if (action != null) {
             Spacer(Modifier.width(8.dp))
@@ -214,7 +222,7 @@ fun IconBadge(
     Box(
         modifier = modifier
             .size(size)
-            .clip(RoundedCornerShape(12.dp))
+            .clip(RoundedCornerShape(size * 0.34f))
             .background(containerColor),
         contentAlignment = Alignment.Center,
     ) {
@@ -239,7 +247,7 @@ fun IconBadge(
     Box(
         modifier = modifier
             .size(size)
-            .clip(RoundedCornerShape(12.dp))
+            .clip(RoundedCornerShape(size * 0.34f))
             .background(containerColor),
         contentAlignment = Alignment.Center,
     ) {
@@ -284,7 +292,9 @@ fun SectionHeader(
             style = MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.SemiBold,
             color = MaterialTheme.colorScheme.onSurface,
-            modifier = Modifier.weight(1f),
+            modifier = Modifier
+                .weight(1f)
+                .semantics { heading() },
         )
         if (trailing != null) {
             Spacer(Modifier.width(8.dp))
@@ -301,8 +311,9 @@ fun AnimatedProgressBar(
     trackColor: Color = MaterialTheme.colorScheme.surfaceVariant,
     height: Dp = 8.dp,
 ) {
+    val safeProgress = if (progress.isFinite()) progress.coerceIn(0f, 1f) else 0f
     val animated by animateFloatAsState(
-        targetValue = progress.coerceIn(0f, 1f),
+        targetValue = safeProgress,
         animationSpec = tween(durationMillis = 550),
         label = "progress",
     )

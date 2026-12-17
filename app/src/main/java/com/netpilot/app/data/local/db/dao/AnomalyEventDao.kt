@@ -12,9 +12,6 @@ interface AnomalyEventDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(event: AnomalyEventEntity): Long
 
-    @Query("SELECT * FROM anomaly_events ORDER BY detectedAt DESC")
-    suspend fun getAll(): List<AnomalyEventEntity>
-
     @Query("SELECT DISTINCT packageName FROM anomaly_events WHERE detectedAt >= :sinceMs")
     suspend fun getPackageNamesSince(sinceMs: Long): List<String>
 

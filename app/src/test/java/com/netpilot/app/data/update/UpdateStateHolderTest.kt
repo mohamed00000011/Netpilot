@@ -198,6 +198,22 @@ class UpdateStateHolderTest {
     }
 
     @Test
+    fun repeatedDismissKeepsTheSameVersionHidden() = runTest {
+        val holder = holder { UpdateCheckResult.Available(info) }
+        holder.checkSilentlyIfNeeded(10002)
+        assertEquals(info, holder.availableUpdate.value)
+
+        // A double tap on dismiss must not forget the dismissed version.
+        holder.dismiss()
+        holder.dismiss()
+        assertNull(holder.availableUpdate.value)
+
+        nowMs += UpdateStateHolder.CHECK_INTERVAL_MS
+        holder.checkSilentlyIfNeeded(10002)
+        assertNull(holder.availableUpdate.value)
+    }
+
+    @Test
     fun clockRollbackDoesNotFreezeSilentCheckAndPendingInstallIsTracked() = runTest {
         var calls = 0
         val holder = holder {

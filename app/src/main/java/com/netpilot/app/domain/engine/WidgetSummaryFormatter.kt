@@ -1,9 +1,9 @@
 package com.netpilot.app.domain.engine
 
+import com.netpilot.app.domain.model.AppUsageSummary
 import com.netpilot.app.domain.model.DataPackage
 import com.netpilot.app.domain.model.DisplayUnit
 import java.time.ZoneId
-import kotlin.math.roundToInt
 
 /**
  * Pure Kotlin formatter for the Home Screen Widget (docs/02-requirements.md WID-01).
@@ -20,6 +20,16 @@ data class WidgetSummary(
 object WidgetSummaryFormatter {
 
     const val NO_ACTIVE_PACKAGE_TEXT = "لا توجد باقة نشطة"
+
+    /**
+     * Today's device total for the widget, excluding the aggregate `uid:-1` row and saturating
+     * instead of wrapping on overflow (same policy as the dashboard).
+     */
+    fun deviceTodayBytes(summaries: List<AppUsageSummary>): Long = ByteTotals.sumSaturated(
+        summaries
+            .filter { it.packageName != "uid:-1" }
+            .map { ByteTotals.addSaturated(it.rxBytes, it.txBytes) },
+    )
 
     fun format(
         vpnRunning: Boolean,
@@ -46,16 +56,26 @@ object WidgetSummaryFormatter {
         val forecasts = activeOnly.map { pkg ->
             pkg to PackageCalculator.calculate(pkg, nowMs, zoneId)
         }
-        val (primaryPkg, primaryForecast) = forecasts.minBy { (pkg, forecast) ->
-            remainingPercentFor(pkg, forecast)
-        }
-        val remainingPercent = remainingPercentFor(primaryPkg, primaryForecast)
+        val (primaryPkg, primaryForecast) = PackagePriority.mostCritical(forecasts)
+            ?: return WidgetSummary( // unreachable: activeOnly is not empty
+                vpnRunning = vpnRunning,
+                todayUsageFormatted = todayUsageFormatted,
+                packageSummaryText = NO_ACTIVE_PACKAGE_TEXT,
+                hasActivePackage = false,
+                primaryPackageRemainingPercent = null,
+            )
+        val displayPercent = PackagePriority.remainingPercent(
+            limitBytes = primaryPkg.limitBytes,
+            remainingBytes = primaryForecast.remainingBytes,
+            usedPercent = primaryForecast.usedPercent,
+        )
+        val exhausted = displayPercent == 0
 
         val countSuffix = if (activeOnly.size > 1) " (+${activeOnly.size - 1})" else ""
-        val packageSummaryText = if (remainingPercent <= 0) {
+        val packageSummaryText = if (exhausted) {
             "${primaryPkg.name}$countSuffix: انتهت (0%)"
         } else {
-            "${primaryPkg.name}$countSuffix: متبقي $remainingPercent%"
+            "${primaryPkg.name}$countSuffix: متبقي $displayPercent%"
         }
 
         return WidgetSummary(
@@ -63,14 +83,7 @@ object WidgetSummaryFormatter {
             todayUsageFormatted = todayUsageFormatted,
             packageSummaryText = packageSummaryText,
             hasActivePackage = true,
-            primaryPackageRemainingPercent = remainingPercent,
+            primaryPackageRemainingPercent = displayPercent,
         )
     }
-
-    private fun remainingPercentFor(pkg: DataPackage, forecast: com.netpilot.app.domain.model.PackageForecast): Int =
-        if (pkg.limitBytes <= 0L || forecast.remainingBytes == 0L) {
-            0
-        } else {
-            (100.0 - forecast.usedPercent).coerceIn(0.0, 100.0).roundToInt()
-        }
 }

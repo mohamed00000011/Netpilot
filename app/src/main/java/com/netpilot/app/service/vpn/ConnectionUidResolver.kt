@@ -3,6 +3,7 @@ package com.netpilot.app.service.vpn
 import android.content.Context
 import android.net.ConnectivityManager
 import android.os.Build
+import android.os.SystemClock
 import java.io.File
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -70,7 +71,8 @@ class ConnectionUidResolver(context: Context) {
         dstIp: ByteArray,
         dstPort: Int,
     ): Int {
-        val now = System.currentTimeMillis()
+        // Monotonic clock: cache TTLs must not be affected by wall-clock changes.
+        val now = SystemClock.elapsedRealtime()
         val cacheKey = buildCacheKey(protocol, srcIp, srcPort, dstIp, dstPort)
         flowCache[cacheKey]?.let { cached ->
             if (now - cached.atMs <= FLOW_CACHE_TTL_MS) return cached.uid

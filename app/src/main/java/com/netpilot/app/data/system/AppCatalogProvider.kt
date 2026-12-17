@@ -351,7 +351,7 @@ class AppCatalogProvider(private val context: Context) {
                     launcherApps
                         ?.getActivityList(cloneEntry.packageName, cloneEntry.profile)
                         ?.firstOrNull()
-                        ?.getBadgedIcon(0)
+                        ?.getBadgedIcon(context.resources.displayMetrics.densityDpi)
                         ?: return@withContext null
                 } else {
                     packageManager.getApplicationIcon(key)
@@ -362,6 +362,9 @@ class AppCatalogProvider(private val context: Context) {
                 drawable.setBounds(0, 0, sizePx, sizePx)
                 drawable.draw(canvas)
                 bmp.asImageBitmap()
+            } catch (_: PackageManager.NameNotFoundException) {
+                // The app was uninstalled between listing and icon load.
+                null
             } catch (_: RuntimeException) {
                 null
             }

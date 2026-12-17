@@ -19,6 +19,11 @@ object UsageSampleReconciler {
         val txBytes: Long,
     )
 
+    data class SliceDeficit(
+        val bucketStartMs: Long,
+        val usage: SummaryUsage,
+    )
+
     /**
      * Merges repeated summary buckets of the same UID and drops the aggregate `UID_ALL`
      * row plus empty buckets.
@@ -29,8 +34,8 @@ object UsageSampleReconciler {
             if (entry.uid == UID_ALL) continue
             if (entry.rxBytes <= 0L && entry.txBytes <= 0L) continue
             val accumulated = totals.getOrPut(entry.uid) { LongArray(2) }
-            accumulated[0] += entry.rxBytes.coerceAtLeast(0L)
-            accumulated[1] += entry.txBytes.coerceAtLeast(0L)
+            accumulated[0] = ByteTotals.addSaturated(accumulated[0], entry.rxBytes)
+            accumulated[1] = ByteTotals.addSaturated(accumulated[1], entry.txBytes)
         }
         return totals.map { (uid, bytes) -> SummaryUsage(uid, bytes[0], bytes[1]) }
     }
@@ -43,4 +48,58 @@ object UsageSampleReconciler {
         detailsUids: Set<Int>,
         summary: List<SummaryUsage>,
     ): List<SummaryUsage> = aggregateByUid(summary).filter { it.uid !in detailsUids }
+
+    /**
+     * Reconciles per-UID totals from `queryDetails()` against `querySummary()`.
+     *
+     * In addition to completely absent UIDs (such as `UID_TETHERING = -5`), some devices report
+     * only part of a special UID's traffic in `queryDetails()` while `querySummary()` contains
+     * the full total. Whenever `summary > details` for a UID, only the positive deficit
+     * `(summary - details)` is emitted so no bytes are lost or double-counted.
+     */
+    fun reconcileDeficit(
+        detailsTotalsByUid: Map<Int, SummaryUsage>,
+        summary: List<SummaryUsage>,
+    ): List<SummaryUsage> {
+        val result = ArrayList<SummaryUsage>()
+        for (entry in aggregateByUid(summary)) {
+            val reported = detailsTotalsByUid[entry.uid]
+            val deficitRx = (entry.rxBytes - (reported?.rxBytes ?: 0L)).coerceAtLeast(0L)
+            val deficitTx = (entry.txBytes - (reported?.txBytes ?: 0L)).coerceAtLeast(0L)
+            if (deficitRx > 0L || deficitTx > 0L) {
+                result += SummaryUsage(uid = entry.uid, rxBytes = deficitRx, txBytes = deficitTx)
+            }
+        }
+        return result
+    }
+
+    /**
+     * Caps the sum of per-slice deficits by the overall deficit of each UID and direction.
+     * Without this cap, a slice where details exceed summary (for example rounding across bucket
+     * boundaries) can make the positive deficits of other slices add up to more than the
+     * real overall deficit `(summary - details)`.
+     */
+    fun applyDeficitBudget(
+        overallDeficits: List<SummaryUsage>,
+        sliceDeficits: List<SliceDeficit>,
+    ): List<SliceDeficit> {
+        val remaining = HashMap<Int, LongArray>()
+        for (entry in aggregateByUid(overallDeficits)) {
+            remaining[entry.uid] = longArrayOf(entry.rxBytes, entry.txBytes)
+        }
+        val result = ArrayList<SliceDeficit>()
+        for (slice in sliceDeficits) {
+            val budget = remaining[slice.usage.uid] ?: continue
+            val rx = minOf(slice.usage.rxBytes.coerceAtLeast(0L), budget[0])
+            val tx = minOf(slice.usage.txBytes.coerceAtLeast(0L), budget[1])
+            if (rx <= 0L && tx <= 0L) continue
+            budget[0] -= rx
+            budget[1] -= tx
+            result += SliceDeficit(
+                bucketStartMs = slice.bucketStartMs,
+                usage = SummaryUsage(uid = slice.usage.uid, rxBytes = rx, txBytes = tx),
+            )
+        }
+        return result
+    }
 }

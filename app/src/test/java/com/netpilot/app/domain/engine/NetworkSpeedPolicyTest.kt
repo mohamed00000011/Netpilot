@@ -24,6 +24,15 @@ class NetworkSpeedPolicyTest {
     }
 
     @Test
+    fun sanitizeLimitKeepsZeroUnlimitedAndClampsPositiveRates() {
+        assertEquals(0, NetworkSpeedPolicy.sanitizeLimitKbps(0))
+        assertEquals(0, NetworkSpeedPolicy.sanitizeLimitKbps(-10))
+        assertEquals(64, NetworkSpeedPolicy.sanitizeLimitKbps(1))
+        assertEquals(512, NetworkSpeedPolicy.sanitizeLimitKbps(512))
+        assertEquals(20_000, NetworkSpeedPolicy.sanitizeLimitKbps(50_000))
+    }
+
+    @Test
     fun appliesSavedRuleWhenConfiguredByUser() {
         val rule = NetworkSpeedRule(
             networkKey = "WIFI:Office",

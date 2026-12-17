@@ -3,8 +3,8 @@ package com.netpilot.app.service.vpn
 import com.netpilot.app.domain.model.FirewallMode
 import com.netpilot.app.domain.model.FirewallRule
 import com.netpilot.app.domain.model.NetworkType
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNull
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class FirewallEvaluatorTest {
@@ -20,7 +20,7 @@ class FirewallEvaluatorTest {
     )
 
     @Test
-    fun blockedAttemptResolvesRealBlockedPackageAndNetwork() {
+    fun blacklistBlocksAppOnRuleNetworkOnly() {
         val snapshot = FirewallSnapshot(
             mode = FirewallMode.BLACKLIST,
             networkType = NetworkType.MOBILE,
@@ -34,26 +34,38 @@ class FirewallEvaluatorTest {
             ),
         )
         val eval = evaluator(snapshot, mapOf(10123 to listOf("com.example.app")))
-        val attempt = eval.blockedAttempt(10123, 100L)
-        assertEquals(BlockedAttempt(10123, "com.example.app", NetworkType.MOBILE), attempt)
+        assertFalse(eval.isAllowed(10123, 6, 443, 0L))
     }
 
     @Test
-    fun blockedAttemptIgnoresSystemAndUnknownUids() {
-        val snapshot = FirewallSnapshot(
-            mode = FirewallMode.WHITELIST,
-            networkType = NetworkType.WIFI,
+    fun blacklistAllowsAppWithoutRule() {
+        val eval = evaluator(
+            FirewallSnapshot(mode = FirewallMode.BLACKLIST, networkType = NetworkType.WIFI),
+            mapOf(10123 to listOf("com.example.app")),
         )
-        val eval = evaluator(snapshot, emptyMap())
-        assertNull(eval.blockedAttempt(-1, 0L))
-        assertNull(eval.blockedAttempt(0, 0L))
-        assertNull(eval.blockedAttempt(1000, 0L))
-        assertNull(eval.blockedAttempt(1051, 0L))
-        assertNull(eval.blockedAttempt(10123, 0L)) // no packages resolved
+        assertTrue(eval.isAllowed(10123, 6, 443, 0L))
     }
 
     @Test
-    fun blockedAttemptIsNullForAllowedApp() {
+    fun whitelistBlocksAppWithoutExplicitAllow() {
+        val eval = evaluator(
+            FirewallSnapshot(mode = FirewallMode.WHITELIST, networkType = NetworkType.WIFI),
+            mapOf(10123 to listOf("com.example.app")),
+        )
+        assertFalse(eval.isAllowed(10123, 6, 443, 0L))
+    }
+
+    @Test
+    fun systemUidIsAlwaysAllowed() {
+        val eval = evaluator(
+            FirewallSnapshot(mode = FirewallMode.WHITELIST, networkType = NetworkType.WIFI),
+            emptyMap(),
+        )
+        assertTrue(eval.isAllowed(1000, 6, 443, 0L))
+    }
+
+    @Test
+    fun foregroundOverrideAllowsExplicitBlockOnlyWhileForeground() {
         val snapshot = FirewallSnapshot(
             mode = FirewallMode.BLACKLIST,
             networkType = NetworkType.WIFI,
@@ -61,16 +73,37 @@ class FirewallEvaluatorTest {
                 "com.example.app" to FirewallRule(
                     packageName = "com.example.app",
                     uid = 10123,
-                    allowWifi = true,
+                    allowWifi = false,
                 ),
             ),
+            foregroundOverrideEnabled = true,
         )
-        val eval = evaluator(snapshot, mapOf(10123 to listOf("com.example.app")))
-        assertNull(eval.blockedAttempt(10123, 0L))
+        val packages = mapOf(10123 to listOf("com.example.app"))
+        assertTrue(evaluator(snapshot, packages, foreground = true).isAllowed(10123, 6, 443, 0L))
+        assertFalse(evaluator(snapshot, packages, foreground = false).isAllowed(10123, 6, 443, 0L))
     }
 
     @Test
-    fun blockedAttemptDetectsBackgroundBlockWhenNotForeground() {
+    fun foregroundOverrideDoesNotBypassBackgroundBlock() {
+        val snapshot = FirewallSnapshot(
+            mode = FirewallMode.BLACKLIST,
+            networkType = NetworkType.WIFI,
+            rulesByPackage = mapOf(
+                "com.example.app" to FirewallRule(
+                    packageName = "com.example.app",
+                    uid = 10123,
+                    blockBackground = true,
+                ),
+            ),
+            foregroundOverrideEnabled = true,
+        )
+        val packages = mapOf(10123 to listOf("com.example.app"))
+        assertTrue(evaluator(snapshot, packages, foreground = true).isAllowed(10123, 6, 443, 0L))
+        assertFalse(evaluator(snapshot, packages, foreground = false).isAllowed(10123, 6, 443, 0L))
+    }
+
+    @Test
+    fun backgroundBlockAppliesOnlyWhenNotForeground() {
         val snapshot = FirewallSnapshot(
             mode = FirewallMode.BLACKLIST,
             networkType = NetworkType.WIFI,
@@ -82,10 +115,8 @@ class FirewallEvaluatorTest {
                 ),
             ),
         )
-        val eval = evaluator(snapshot, mapOf(10123 to listOf("com.example.app")), foreground = false)
-        assertEquals(
-            BlockedAttempt(10123, "com.example.app", NetworkType.WIFI),
-            eval.blockedAttempt(10123, 0L),
-        )
+        val packages = mapOf(10123 to listOf("com.example.app"))
+        assertTrue(evaluator(snapshot, packages, foreground = true).isAllowed(10123, 6, 443, 0L))
+        assertFalse(evaluator(snapshot, packages, foreground = false).isAllowed(10123, 6, 443, 0L))
     }
 }

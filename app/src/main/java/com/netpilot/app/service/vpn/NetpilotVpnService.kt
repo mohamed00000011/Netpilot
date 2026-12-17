@@ -19,7 +19,6 @@ import com.netpilot.app.AppContainer
 import com.netpilot.app.NetpilotApp
 import com.netpilot.app.R
 import com.netpilot.app.data.system.AppCatalogProvider
-import com.netpilot.app.data.system.PermissionHelper
 import com.netpilot.app.domain.engine.ByteFormatters
 import com.netpilot.app.domain.engine.FirewallPolicy
 import com.netpilot.app.domain.engine.FirewallUidPolicy
@@ -88,6 +87,7 @@ class NetpilotVpnService : VpnService() {
     private var trafficShaper: TokenBucketTrafficShaper? = null
 
     private var startJob: Job? = null
+    @Volatile
     private var initialized = false
     @Volatile
     private var shuttingDown = false
@@ -95,18 +95,20 @@ class NetpilotVpnService : VpnService() {
     private var lastStartId: Int = 0
     private var networkCallbackRegistered = false
 
-    private var currentMode: FirewallMode = FirewallMode.BLACKLIST
     private var currentSpeedLimit = false
     private var currentRules: List<FirewallRule> = emptyList()
+    @Volatile
     private var currentNetworkType: NetworkType = NetworkType.WIFI
+    @Volatile
     private var currentDisallowed: Set<String> = emptySet()
     private var currentTemporaryAllowed: Set<String> = emptySet()
+    private var currentForegroundOverride: Boolean = false
     @Volatile
     private var speedShapingBypassActive: Boolean = false
-    private var currentDnsServers: List<InetAddress> = emptyList()
-    private var currentIpv6Supported: Boolean = false
     @Volatile
-    private var blockedAttemptAlertsEnabled: Boolean = true
+    private var currentDnsServers: List<InetAddress> = emptyList()
+    @Volatile
+    private var currentIpv6Supported: Boolean = false
 
     private val protector = object : SocketProtector {
         override fun protect(socket: Socket): Boolean =
@@ -165,7 +167,13 @@ class NetpilotVpnService : VpnService() {
     override fun onDestroy() {
         // Destroyed by the system, not an explicit ACTION_STOP: keep the
         // user's "VPN was active" flag so BootReceiver can restore it.
-        performShutdown(VpnStopReason.NONE)
+        // The fallback stopService() path in VpnController sets USER_STOPPED first.
+        val reason = if (VpnStateHolder.state.value.stopReason == VpnStopReason.USER_STOPPED) {
+            VpnStopReason.USER_STOPPED
+        } else {
+            VpnStopReason.NONE
+        }
+        performShutdown(reason)
         super.onDestroy()
     }
 
@@ -216,17 +224,15 @@ class NetpilotVpnService : VpnService() {
     private suspend fun startInternal() {
         try {
             val settings = container.settingsRepository
-            val initialMode = settings.firewallMode.first()
             val initialSpeed = settings.speedLimitEnabled.first()
             val initialDownload = settings.downloadLimitKbps.first()
             val initialUpload = settings.uploadLimitKbps.first()
-            val initialBlockedAttemptAlerts = settings.blockedAttemptAlertsEnabled.first()
             val initialRules = container.firewallRepository.getRules()
+            val initialForegroundOverride = settings.foregroundOverrideEnabled.first()
 
-            currentMode = initialMode
             currentSpeedLimit = initialSpeed
             currentRules = initialRules
-            blockedAttemptAlertsEnabled = initialBlockedAttemptAlerts
+            currentForegroundOverride = initialForegroundOverride
 
             val netInfo = withContext(Dispatchers.Default) { detectNetworkInfo() }
             currentNetworkType = netInfo.networkType
@@ -234,11 +240,10 @@ class NetpilotVpnService : VpnService() {
             currentIpv6Supported = netInfo.ipv6Supported
             snapshot.set(
                 FirewallSnapshot(
-                    mode = initialMode,
                     networkType = netInfo.networkType,
                     rulesByPackage = initialRules.associateBy { it.packageName },
-                    speedLimitEnabled = initialSpeed,
                     temporaryAllowedPackages = currentTemporaryAllowed,
+                    foregroundOverrideEnabled = initialForegroundOverride,
                 ),
             )
 
@@ -269,12 +274,25 @@ class NetpilotVpnService : VpnService() {
 
             val disallowed = computeDisallowed(
                 rules = initialRules,
-                mode = initialMode,
                 networkType = netInfo.networkType,
                 speedLimitEnabled = initialSpeed,
                 temporaryAllowedPackages = currentTemporaryAllowed,
             )
-            val pfd = establishTunnel(disallowed, netInfo)
+            val pfd = withContext(Dispatchers.IO) {
+                val established = establishTunnel(disallowed, netInfo)
+                if (established != null && !isActive) {
+                    // Stopped while starting: the coroutine is cancelled and the
+                    // caller never receives the value, so close the TUN here.
+                    try {
+                        established.close()
+                    } catch (_: RuntimeException) {
+                        // Ignore close failures.
+                    }
+                    null
+                } else {
+                    established
+                }
+            }
             if (pfd == null) {
                 val reason = if (VpnService.prepare(this) != null) {
                     VpnStopReason.PERMISSION_DENIED
@@ -333,23 +351,8 @@ class NetpilotVpnService : VpnService() {
         evaluator = eval,
         tracker = fore,
                     trafficShaper = trafficShaper ?: NoOpTrafficShaper,
-            onBlockedAttempt = ::handleBlockedAttempt,
             isSpeedShapingExempt = { uid -> uid == FirewallUidPolicy.UID_SYSTEM && speedShapingBypassActive },
         )
-
-    private fun handleBlockedAttempt(uid: Int, packageName: String, networkType: NetworkType) {
-        if (!blockedAttemptAlertsEnabled || shuttingDown || packageName.isBlank()) return
-        if (!PermissionHelper.hasNotificationPermission(this)) return
-        val gate = container.blockedAttemptAlertGate
-        if (!gate.tryNotify(packageName, networkType, System.currentTimeMillis())) return
-        container.applicationScope.launch(Dispatchers.IO) {
-            try {
-                container.notificationHelper.notifyBlockedAppAttempt(uid, packageName, networkType)
-            } catch (_: RuntimeException) {
-                // Notification failures must never affect the running VPN.
-            }
-        }
-    }
 
     private fun launchInstallerBypassCollector() {
         serviceScope.launch {
@@ -365,11 +368,6 @@ class NetpilotVpnService : VpnService() {
     }
 
     private fun launchConfigCollectors() {
-        serviceScope.launch {
-            container.settingsRepository.firewallMode.collect { mode ->
-                applyConfiguration(mode = mode)
-            }
-        }
         serviceScope.launch {
             container.settingsRepository.speedLimitEnabled.collect { enabled ->
                 applyConfiguration(speedLimitEnabled = enabled)
@@ -388,8 +386,17 @@ class NetpilotVpnService : VpnService() {
             }
         }
         serviceScope.launch {
-            container.settingsRepository.blockedAttemptAlertsEnabled.collect { enabled ->
-                blockedAttemptAlertsEnabled = enabled
+            container.settingsRepository.foregroundOverrideEnabled.collect { enabled ->
+                applyConfiguration(foregroundOverrideEnabled = enabled)
+            }
+        }
+        // Usage Access can be granted again while the screen stays on (for example from
+        // system settings). Re-check periodically so background blocking resumes without
+        // requiring a screen off/on cycle or a VPN restart.
+        serviceScope.launch {
+            while (isActive && !shuttingDown) {
+                delay(FOREGROUND_PERMISSION_RECHECK_MS)
+                if (initialized) tracker?.refreshPermissionIfNeeded()
             }
         }
         serviceScope.launch {
@@ -487,19 +494,19 @@ class NetpilotVpnService : VpnService() {
     }
 
     private suspend fun applyConfiguration(
-        mode: FirewallMode? = null,
         speedLimitEnabled: Boolean? = null,
         rules: List<FirewallRule>? = null,
+        foregroundOverrideEnabled: Boolean? = null,
     ) {
         val shouldStop = configMutex.withLock {
             if (!initialized || shuttingDown) return@withLock false
             val previousSpeed = currentSpeedLimit
-            val newMode = mode ?: currentMode
             val newSpeed = speedLimitEnabled ?: currentSpeedLimit
             val newRules = rules ?: currentRules
-            currentMode = newMode
+            val newForegroundOverride = foregroundOverrideEnabled ?: currentForegroundOverride
             currentSpeedLimit = newSpeed
             currentRules = newRules
+            currentForegroundOverride = newForegroundOverride
             trafficShaper?.setEnabled(newSpeed)
             if (!newSpeed && previousSpeed) {
                 engine?.wakeUp()
@@ -512,17 +519,15 @@ class NetpilotVpnService : VpnService() {
             // Instant in-memory policy map update (no TUN rebuild needed for background blocking).
             snapshot.set(
                 FirewallSnapshot(
-                    mode = newMode,
                     networkType = netInfo.networkType,
                     rulesByPackage = newRules.associateBy { it.packageName },
-                    speedLimitEnabled = newSpeed,
                     temporaryAllowedPackages = currentTemporaryAllowed,
+                    foregroundOverrideEnabled = newForegroundOverride,
                 ),
             )
 
             val desiredDisallowed = computeDisallowed(
                 rules = newRules,
-                mode = newMode,
                 networkType = netInfo.networkType,
                 speedLimitEnabled = newSpeed,
                 temporaryAllowedPackages = currentTemporaryAllowed,
@@ -537,7 +542,7 @@ class NetpilotVpnService : VpnService() {
                 speedLimitEnabled != null &&
                 previousSpeed &&
                 !newSpeed &&
-                !hasActiveFirewallBlocking(newMode, newRules, netInfo.networkType)
+                !FirewallPolicy.hasActiveBlocking(newRules)
 
             val dnsChanged = netInfo.dnsServers != currentDnsServers
             val ipv6Changed = netInfo.ipv6Supported != currentIpv6Supported
@@ -553,29 +558,8 @@ class NetpilotVpnService : VpnService() {
         }
     }
 
-    private fun hasActiveFirewallBlocking(
-        mode: FirewallMode,
-        rules: List<FirewallRule>,
-        networkType: NetworkType,
-    ): Boolean {
-        if (mode == FirewallMode.WHITELIST) return true
-        return rules.any { rule ->
-            if (rule.packageName in FirewallPolicy.DEFAULT_EXEMPT_PACKAGES ||
-                rule.uid in FirewallPolicy.DEFAULT_EXEMPT_UIDS
-            ) {
-                return@any false
-            }
-            val networkBlocked = when (networkType) {
-                NetworkType.WIFI -> !rule.allowWifi
-                NetworkType.MOBILE -> !rule.allowMobile
-            }
-            networkBlocked || rule.blockBackground
-        }
-    }
-
     private suspend fun computeDisallowed(
         rules: List<FirewallRule>,
-        mode: FirewallMode,
         networkType: NetworkType,
         speedLimitEnabled: Boolean,
         temporaryAllowedPackages: Set<String> = emptySet(),
@@ -597,7 +581,7 @@ class NetpilotVpnService : VpnService() {
         DisallowedPackagesSelector.select(
             installedApps = installed,
             rules = rules,
-            mode = mode,
+            mode = FirewallMode.BLACKLIST,
             networkType = networkType,
             speedLimitEnabled = speedLimitEnabled,
             selfPackage = packageName,
@@ -841,12 +825,13 @@ class NetpilotVpnService : VpnService() {
     }
 
     private fun stopVpn(reason: VpnStopReason, startId: Int = lastStartId) {
-        if (performShutdown(reason)) {
-            if (startId > 0) {
-                stopSelfResult(startId)
-            } else {
-                stopSelf()
-            }
+        performShutdown(reason)
+        // Always consume the start id, even when shutdown was already in progress: a new
+        // ACTION_STOP start command that arrives while shuttingDown must not be left unstopped.
+        if (startId > 0) {
+            stopSelfResult(startId)
+        } else {
+            stopSelf()
         }
     }
 
@@ -932,6 +917,7 @@ class NetpilotVpnService : VpnService() {
         const val ACTION_START = "com.netpilot.app.action.VPN_START"
         const val ACTION_STOP = "com.netpilot.app.action.VPN_STOP"
         private const val MTU = 1500
+        private const val FOREGROUND_PERMISSION_RECHECK_MS = 5_000L
         private val FALLBACK_DNS: InetAddress =
             InetAddress.getByAddress(byteArrayOf(8, 8, 8, 8))
     }

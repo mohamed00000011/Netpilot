@@ -47,7 +47,7 @@ object BucketWindowEstimator {
             }
             if (weighted <= 0L) continue
             val prev = totals[row.packageName] ?: 0L
-            totals[row.packageName] = if (prev > Long.MAX_VALUE - weighted) Long.MAX_VALUE else prev + weighted
+            totals[row.packageName] = ByteTotals.addSaturated(prev, weighted)
         }
         return totals
     }

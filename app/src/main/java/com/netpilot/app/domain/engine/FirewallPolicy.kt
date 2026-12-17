@@ -69,6 +69,12 @@ object FirewallPolicy {
         "com.hihonor.systemmanager",
     )
 
+    /**
+     * [allowForegroundOverride] is the optional "allow a blocked app while it is open"
+     * setting: while the app is really in the foreground any firewall block (a rule or the
+     * whitelist default deny) is lifted, and it is re-applied as soon as the app leaves
+     * the foreground or the screen turns off.
+     */
     fun isAllowed(
         mode: FirewallMode,
         networkType: NetworkType,
@@ -76,6 +82,7 @@ object FirewallPolicy {
         isForeground: Boolean,
         isSystemException: Boolean = false,
         temporaryAllowedPackages: Set<String> = emptySet(),
+        allowForegroundOverride: Boolean = false,
     ): Boolean {
         if (isSystemException) return true
         if (rule != null && (
@@ -95,7 +102,11 @@ object FirewallPolicy {
                 if (rule == null || !rule.whitelistAllowed) false else allowOnNetwork(rule, networkType)
             }
         }
-        if (!networkAllowed) return false
+        if (!networkAllowed) {
+            // Optional "allow while open": the user is actively using this app right now,
+            // so let it work and re-block it once it leaves the foreground.
+            if (!(allowForegroundOverride && isForeground)) return false
+        }
         if (rule != null && rule.blockBackground && !isForeground) return false
         return true
     }
@@ -105,4 +116,19 @@ object FirewallPolicy {
             NetworkType.WIFI -> rule.allowWifi
             NetworkType.MOBILE -> rule.allowMobile
         }
+
+    /**
+     * True when a saved rule can block traffic on any network: a non-exempt app is
+     * denied Wi-Fi, denied mobile data, or blocked in the background. The current
+     * network is deliberately ignored so a rule saved for the other network is never
+     * forgotten. Shared by the VPN service (may the VPN stop?) and BootReceiver
+     * (restore protection after boot?) so both always agree.
+     */
+    fun hasActiveBlocking(rules: List<FirewallRule>): Boolean = rules.any { rule ->
+        if (rule.packageName in DEFAULT_EXEMPT_PACKAGES || rule.uid in DEFAULT_EXEMPT_UIDS) {
+            false
+        } else {
+            !rule.allowWifi || !rule.allowMobile || rule.blockBackground
+        }
+    }
 }

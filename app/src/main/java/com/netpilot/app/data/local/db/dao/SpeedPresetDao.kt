@@ -10,7 +10,4 @@ interface SpeedPresetDao {
 
     @Query("SELECT * FROM speed_presets ORDER BY id")
     fun observeAll(): Flow<List<SpeedPresetEntity>>
-
-    @Query("SELECT * FROM speed_presets ORDER BY id")
-    suspend fun getAll(): List<SpeedPresetEntity>
 }

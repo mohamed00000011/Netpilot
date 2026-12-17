@@ -99,11 +99,26 @@ class ForegroundAppTracker(
         if (!running.get()) return false
         val current = state.get()
         if (!current.screenOn) return false
+        // Usage Access missing: the foreground app cannot be observed at all, so
+        // background blocking is inactive (docs/03: it stops and a guidance card is
+        // shown) instead of cutting every app that has a background rule.
+        if (!hasUsageAccess) return true
+        // Work-profile/cloned UIDs live in another user: their usage events are not visible
+        // to this user. Never apply background blocking on an unknown state, otherwise apps
+        // the user is actively using in the other profile get cut.
+        if (ForegroundEventFolder.isUnobservableProfileUid(uid)) return true
         if (current.currentPackage == null && current.lastLeftPackage == null) return false
         val packages = packagesForUid(uid)
         if (packages.isEmpty()) return false
         return packages.any { pkg ->
-            ForegroundEventFolder.isPackageForeground(current, pkg, nowMs, graceMs)
+            // Secondary-profile packages are stored as clone:<uid>:<pkg> while UsageEvents
+            // report the real package name, so compare the visible name.
+            val visibleName = if (pkg.startsWith(AppCatalogProvider.CLONE_KEY_PREFIX)) {
+                pkg.substringAfterLast(':')
+            } else {
+                pkg
+            }
+            ForegroundEventFolder.isPackageForeground(current, visibleName, nowMs, graceMs)
         }
     }
 
@@ -232,6 +247,8 @@ class ForegroundAppTracker(
         }
 
         synchronized(lock) {
+            // Discard a scan that started before a screen on/off reset: its events are stale.
+            if (lastQueryEndMs.get() != previousEnd) return
             var updated = state.get()
             resumed.sortBy { it.first }
             for ((timestamp, pkg) in resumed) {

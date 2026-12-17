@@ -11,6 +11,7 @@ class NetpilotApp : Application() {
     override fun onCreate() {
         super.onCreate()
         container = AppContainer(this)
+        container.notificationHelper.cancelLegacyFirewallAlerts()
         TrafficSyncWorker.schedule(this)
     }
 }

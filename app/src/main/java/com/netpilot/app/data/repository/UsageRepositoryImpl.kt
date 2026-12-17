@@ -3,7 +3,6 @@ package com.netpilot.app.data.repository
 import android.os.Build
 import androidx.room.withTransaction
 import com.netpilot.app.data.local.db.NetpilotDatabase
-import com.netpilot.app.data.local.db.entities.AppLastSeenEntity
 import com.netpilot.app.domain.engine.UsageAggregator
 import com.netpilot.app.domain.engine.UsageWindowAggregator
 import com.netpilot.app.domain.model.AppUsageSummary
@@ -88,22 +87,6 @@ class UsageRepositoryImpl(
                 backgroundBytes = totals.backgroundBytes,
             )
         }
-    }
-
-    override suspend fun getLastConnectedAt(packageName: String): Long? =
-        lastSeenDao.get(packageName)?.lastConnectedAt
-
-    override suspend fun setLastConnectedAt(packageName: String, timestampMs: Long, source: String) {
-        val existing = lastSeenDao.get(packageName)
-        lastSeenDao.upsert(
-            AppLastSeenEntity(
-                packageName = packageName,
-                lastConnectedAt = timestampMs,
-                source = source,
-                firstSeenAt = existing?.firstSeenAt ?: timestampMs,
-                lastAnomalyAlertAt = existing?.lastAnomalyAlertAt,
-            ),
-        )
     }
 
     override suspend fun clearAllUsageLogs() {

@@ -1,7 +1,6 @@
 package com.netpilot.app.ui.monitor
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
@@ -29,7 +28,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.List
-import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Lock
@@ -37,12 +38,11 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -76,10 +76,8 @@ import com.netpilot.app.NetpilotApp
 import com.netpilot.app.R
 import com.netpilot.app.data.system.PermissionHelper
 import com.netpilot.app.domain.engine.ByteFormatters
-import com.netpilot.app.domain.engine.RelativeTimeAr
 import com.netpilot.app.domain.model.AppCategory
 import com.netpilot.app.domain.model.DisplayUnit
-import com.netpilot.app.ui.components.AnimatedProgressBar
 import com.netpilot.app.ui.components.CategoryFilterRow
 import com.netpilot.app.ui.components.EmptyState
 import com.netpilot.app.ui.components.ErrorBanner
@@ -93,7 +91,6 @@ import com.netpilot.app.ui.components.ScreenHeader
 import com.netpilot.app.ui.components.SectionHeader
 import com.netpilot.app.ui.components.TagBadge
 import com.netpilot.app.ui.theme.statusColors
-import kotlin.math.roundToInt
 
 @Composable
 fun MonitorScreen() {
@@ -134,6 +131,7 @@ fun MonitorScreen() {
     )
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun MonitorContent(
     state: MonitorUiState,
@@ -161,7 +159,7 @@ private fun MonitorContent(
             }
             ScreenHeader(
                 title = stringResource(R.string.monitor_title),
-                icon = Icons.AutoMirrored.Filled.List,
+                iconRes = R.drawable.ic_monitor,
                 action = {
                     HeaderIconButton(
                         imageVector = Icons.Filled.Refresh,
@@ -191,9 +189,10 @@ private fun MonitorContent(
         }
 
         item {
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 FilterChip(
                     selected = state.sortMode == MonitorSortMode.TOTAL_USAGE,
@@ -216,15 +215,12 @@ private fun MonitorContent(
         }
 
         item {
+            val drainersMode = state.sortMode == MonitorSortMode.BACKGROUND_DRAINERS
             SectionHeader(
                 title = stringResource(
-                    if (state.sortMode == MonitorSortMode.BACKGROUND_DRAINERS) {
-                        R.string.monitor_mode_drainers
-                    } else {
-                        R.string.monitor_list_title
-                    },
+                    if (drainersMode) R.string.monitor_mode_drainers else R.string.monitor_list_title,
                 ),
-                icon = Icons.AutoMirrored.Filled.List,
+                icon = if (drainersMode) Icons.Filled.Warning else Icons.AutoMirrored.Filled.List,
             )
         }
 
@@ -248,7 +244,7 @@ private fun MonitorContent(
                         NetpilotCard {
                             EmptyState(
                                 text = stringResource(R.string.monitor_drainers_empty),
-                                icon = Icons.Filled.Info,
+                                icon = Icons.Filled.CheckCircle,
                                 modifier = Modifier.padding(vertical = 16.dp),
                             )
                         }
@@ -256,7 +252,7 @@ private fun MonitorContent(
                 } else {
                     items(
                         items = state.drainers,
-                        key = { "drainer_${it.packageName}" },
+                        key = { "drainer_${it.packageName}_${it.uid}" },
                         contentType = { "drainer" },
                     ) { row ->
                         BackgroundDrainerRow(
@@ -275,7 +271,7 @@ private fun MonitorContent(
                     NetpilotCard {
                         EmptyState(
                             text = stringResource(R.string.monitor_empty),
-                            icon = Icons.Filled.Info,
+                            iconRes = R.drawable.ic_monitor,
                             modifier = Modifier.padding(vertical = 16.dp),
                         )
                     }
@@ -288,7 +284,7 @@ private fun MonitorContent(
                     key = { it.key },
                     contentType = { "usage" },
                 ) { row ->
-                    AppUsageRow(row = row, unit = state.displayUnit, nowMs = state.nowMs)
+                    AppUsageRow(row = row, unit = state.displayUnit)
                 }
             }
         }
@@ -339,7 +335,7 @@ private fun SummaryCard(state: MonitorUiState) {
     HeroCard {
         Row(verticalAlignment = Alignment.CenterVertically) {
             IconBadge(
-                resId = R.drawable.ic_download,
+                resId = R.drawable.ic_speed,
                 containerColor = Color.White.copy(alpha = 0.14f),
                 contentColor = Color.White.copy(alpha = 0.85f),
                 size = IconBadgeDefaults.HeroSize,
@@ -451,7 +447,7 @@ private fun FiltersCard(
 ) {
     var expanded by rememberSaveable { mutableStateOf(false) }
     val expandedStateText = stringResource(
-        if (expanded) R.string.firewall_state_enabled else R.string.firewall_state_disabled,
+        if (expanded) R.string.common_state_expanded else R.string.common_state_collapsed,
     )
     NetpilotCard {
         Row(
@@ -468,12 +464,29 @@ private fun FiltersCard(
                 iconSize = IconBadgeDefaults.SectionIconSize,
             )
             Spacer(Modifier.width(10.dp))
-            Text(
-                text = stringResource(R.string.monitor_filters_title),
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.weight(1f),
-            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = stringResource(R.string.monitor_filters_title),
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                val summary = stringResource(state.networkFilter.labelRes()) +
+                    " • " + stringResource(state.range.labelRes()) +
+                    if (state.query.isNotBlank()) {
+                        " • " + stringResource(R.string.monitor_search_summary, state.query.trim())
+                    } else {
+                        ""
+                    }
+                Text(
+                    text = summary,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
             Icon(
                 imageVector = if (expanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
                 contentDescription = null,
@@ -483,6 +496,18 @@ private fun FiltersCard(
         AnimatedVisibility(visible = expanded) {
             Column(modifier = Modifier.fillMaxWidth()) {
                 Spacer(Modifier.height(10.dp))
+                val clearQueryIcon: (@Composable () -> Unit)? = if (state.query.isNotEmpty()) {
+                    {
+                        IconButton(onClick = { onQuery("") }) {
+                            Icon(
+                                imageVector = Icons.Filled.Close,
+                                contentDescription = stringResource(R.string.common_clear_search),
+                            )
+                        }
+                    }
+                } else {
+                    null
+                }
                 OutlinedTextField(
                     value = state.query,
                     onValueChange = onQuery,
@@ -491,6 +516,7 @@ private fun FiltersCard(
                     leadingIcon = {
                         Icon(imageVector = Icons.Filled.Search, contentDescription = null)
                     },
+                    trailingIcon = clearQueryIcon,
                     singleLine = true,
                     shape = RoundedCornerShape(14.dp),
                 )
@@ -519,17 +545,13 @@ private fun NetworkFilterRow(
     selected: MonitorNetworkFilter,
     onSelect: (MonitorNetworkFilter) -> Unit,
 ) {
-    val options = listOf(
-        Triple(MonitorNetworkFilter.ALL, stringResource(R.string.monitor_network_all), null),
-        Triple(MonitorNetworkFilter.WIFI, stringResource(R.string.monitor_network_wifi), R.drawable.ic_wifi),
-        Triple(MonitorNetworkFilter.MOBILE, stringResource(R.string.monitor_network_mobile), R.drawable.ic_mobile),
-    )
     ChipRow {
-        options.forEach { (option, label, iconRes) ->
+        MonitorNetworkFilter.entries.forEach { option ->
+            val iconRes = option.iconRes()
             FilterChip(
                 selected = selected == option,
                 onClick = { onSelect(option) },
-                label = { Text(label) },
+                label = { Text(stringResource(option.labelRes())) },
                 leadingIcon = if (iconRes != null) {
                     {
                         Icon(
@@ -548,22 +570,35 @@ private fun NetworkFilterRow(
 
 @Composable
 private fun RangeRow(selected: MonitorRange, onSelect: (MonitorRange) -> Unit) {
-    val options = listOf(
-        MonitorRange.HOUR to stringResource(R.string.monitor_range_hour),
-        MonitorRange.DAY to stringResource(R.string.monitor_range_day),
-        MonitorRange.WEEK to stringResource(R.string.monitor_range_week),
-        MonitorRange.MONTH to stringResource(R.string.monitor_range_month),
-        MonitorRange.CURRENT_CYCLE to stringResource(R.string.monitor_range_cycle),
-    )
     ChipRow {
-        options.forEach { (option, label) ->
+        MonitorRange.entries.forEach { option ->
             FilterChip(
                 selected = selected == option,
                 onClick = { onSelect(option) },
-                label = { Text(label) },
+                label = { Text(stringResource(option.labelRes())) },
             )
         }
     }
+}
+
+private fun MonitorNetworkFilter.labelRes(): Int = when (this) {
+    MonitorNetworkFilter.ALL -> R.string.monitor_network_all
+    MonitorNetworkFilter.WIFI -> R.string.monitor_network_wifi
+    MonitorNetworkFilter.MOBILE -> R.string.monitor_network_mobile
+}
+
+private fun MonitorNetworkFilter.iconRes(): Int? = when (this) {
+    MonitorNetworkFilter.ALL -> null
+    MonitorNetworkFilter.WIFI -> R.drawable.ic_wifi
+    MonitorNetworkFilter.MOBILE -> R.drawable.ic_mobile
+}
+
+private fun MonitorRange.labelRes(): Int = when (this) {
+    MonitorRange.HOUR -> R.string.monitor_range_hour
+    MonitorRange.DAY -> R.string.monitor_range_day
+    MonitorRange.WEEK -> R.string.monitor_range_week
+    MonitorRange.MONTH -> R.string.monitor_range_month
+    MonitorRange.CURRENT_CYCLE -> R.string.monitor_range_cycle
 }
 
 @Composable
@@ -580,107 +615,48 @@ private fun ChipRow(content: @Composable () -> Unit) {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun AppUsageRow(row: MonitorAppRow, unit: DisplayUnit, nowMs: Long) {
-    val lastConnected = remember(row.lastConnectedAt, nowMs) {
-        RelativeTimeAr.format(row.lastConnectedAt, nowMs)
-    }
+private fun AppUsageRow(row: MonitorAppRow, unit: DisplayUnit) {
     val colors = statusColors
-    val backgroundHigh = row.backgroundBytes > row.foregroundBytes && row.backgroundBytes > 0L
-    NetpilotCard(
-        modifier = Modifier.animateContentSize(),
-        contentPadding = PaddingValues(14.dp),
-    ) {
+    NetpilotCard(contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             AppIcon(icon = row.icon, label = row.label)
-            Spacer(Modifier.width(12.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Text(
-                        text = row.label,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    if (row.isSystemApp) {
-                        TagBadge(text = stringResource(R.string.monitor_badge_system))
-                    }
-                    if (row.isCloned) {
-                        TagBadge(text = stringResource(R.string.monitor_badge_cloned))
-                    }
-                    if (row.isDeleted) {
-                        TagBadge(text = stringResource(R.string.monitor_badge_deleted))
-                    }
+            Spacer(Modifier.width(8.dp))
+            FlowRow(
+                modifier = Modifier.weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = row.label,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (row.isSystemApp) {
+                    TagBadge(text = stringResource(R.string.monitor_badge_system))
                 }
-                if (row.hasAnomaly) {
-                    Row(
-                        modifier = Modifier.padding(top = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Warning,
-                            contentDescription = null,
-                            tint = colors.warning,
-                            modifier = Modifier.size(14.dp),
-                        )
-                        Spacer(Modifier.width(4.dp))
-                        Text(
-                            text = stringResource(R.string.monitor_badge_anomaly),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = colors.warning,
-                        )
-                    }
+                if (row.isCloned) {
+                    TagBadge(text = stringResource(R.string.monitor_badge_cloned))
+                }
+                if (row.isDeleted) {
+                    TagBadge(text = stringResource(R.string.monitor_badge_deleted))
                 }
             }
-            Spacer(Modifier.width(8.dp))
+            if (row.hasAnomaly) {
+                Spacer(Modifier.width(4.dp))
+                Icon(
+                    imageVector = Icons.Filled.Warning,
+                    contentDescription = stringResource(R.string.monitor_badge_anomaly),
+                    tint = colors.warning,
+                    modifier = Modifier.size(13.dp),
+                )
+            }
+            Spacer(Modifier.width(6.dp))
             Text(
                 text = ByteFormatters.formatBytes(row.totalBytes, unit),
-                style = MaterialTheme.typography.titleSmall,
+                style = MaterialTheme.typography.labelMedium,
                 fontWeight = FontWeight.Bold,
-            )
-        }
-
-        Spacer(Modifier.height(10.dp))
-        AnimatedProgressBar(
-            progress = row.progress,
-            height = 7.dp,
-            color = if (row.hasAnomaly) colors.warning else MaterialTheme.colorScheme.primary,
-        )
-
-        FlowRow(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(top = 8.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            Text(
-                text = "${stringResource(R.string.monitor_foreground)}: " +
-                    ByteFormatters.formatBytes(row.foregroundBytes, unit),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                text = "${stringResource(R.string.monitor_background)}: " +
-                    ByteFormatters.formatBytes(row.backgroundBytes, unit),
-                style = MaterialTheme.typography.bodySmall,
-                color = if (backgroundHigh) colors.warning else MaterialTheme.colorScheme.onSurfaceVariant,
-                fontWeight = if (backgroundHigh) FontWeight.SemiBold else FontWeight.Normal,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-        if (lastConnected != null) {
-            Spacer(Modifier.height(4.dp))
-            Text(
-                text = lastConnected,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
     }
@@ -694,85 +670,54 @@ private fun BackgroundDrainerRow(
     onToggleBlock: () -> Unit,
 ) {
     val colors = statusColors
-    val percentInt = row.backgroundPercent.roundToInt().coerceIn(0, 100)
-    NetpilotCard {
+    NetpilotCard(contentPadding = PaddingValues(start = 10.dp, end = 4.dp, top = 4.dp, bottom = 4.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             AppIcon(icon = row.icon, label = row.label)
-            Spacer(Modifier.width(10.dp))
-            Column(modifier = Modifier.weight(1f)) {
+            Spacer(Modifier.width(8.dp))
+            FlowRow(
+                modifier = Modifier.weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
                 Text(
                     text = row.label,
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                    modifier = Modifier.padding(top = 2.dp),
-                ) {
-                    if (row.isSystemApp) {
-                        TagBadge(
-                            text = stringResource(R.string.monitor_badge_system),
-                            containerColor = MaterialTheme.colorScheme.surfaceVariant,
-                            contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    if (row.isCloned) {
-                        TagBadge(text = stringResource(R.string.monitor_badge_cloned))
-                    }
-                    Text(
-                        text = stringResource(R.string.monitor_drainer_percent, percentInt),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = if (percentInt >= 50) colors.warning else MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                if (row.isSystemApp) {
+                    TagBadge(text = stringResource(R.string.monitor_badge_system))
+                }
+                if (row.isCloned) {
+                    TagBadge(text = stringResource(R.string.monitor_badge_cloned))
+                }
+                if (row.isDeleted) {
+                    TagBadge(text = stringResource(R.string.monitor_badge_deleted))
                 }
             }
-            Spacer(Modifier.width(8.dp))
+            Spacer(Modifier.width(6.dp))
             Text(
                 text = ByteFormatters.formatBytes(row.backgroundBytes, unit),
-                style = MaterialTheme.typography.titleSmall,
+                style = MaterialTheme.typography.labelMedium,
                 fontWeight = FontWeight.Bold,
                 color = colors.warning,
             )
-        }
-
-        Spacer(Modifier.height(10.dp))
-        AnimatedProgressBar(
-            progress = (row.backgroundPercent / 100.0).coerceIn(0.0, 1.0).toFloat(),
-            height = 7.dp,
-            color = colors.warning,
-        )
-
-        Spacer(Modifier.height(10.dp))
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.End,
-        ) {
             if (row.blockableInFirewall) {
-                if (row.isBlockedInBackground) {
-                    OutlinedButton(onClick = onToggleBlock) {
-                        Text(stringResource(R.string.monitor_drainer_allow))
-                    }
-                } else {
-                    FilledTonalButton(onClick = onToggleBlock) {
-                        Text(stringResource(R.string.monitor_drainer_block))
-                    }
+                IconButton(onClick = onToggleBlock) {
+                    Icon(
+                        imageVector = if (row.isBlockedInBackground) Icons.Filled.Check else Icons.Filled.Lock,
+                        contentDescription = stringResource(
+                            if (row.isBlockedInBackground) {
+                                R.string.monitor_drainer_allow
+                            } else {
+                                R.string.monitor_drainer_block
+                            },
+                        ),
+                        tint = if (row.isBlockedInBackground) colors.success else colors.danger,
+                        modifier = Modifier.size(16.dp),
+                    )
                 }
-            } else {
-                Text(
-                    text = stringResource(
-                        when {
-                            row.isDeleted -> R.string.monitor_badge_deleted
-                            row.isCloned -> R.string.monitor_badge_cloned
-                            else -> R.string.monitor_drainer_system_exempt
-                        },
-                    ),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
             }
         }
     }
@@ -780,8 +725,8 @@ private fun BackgroundDrainerRow(
 
 @Composable
 private fun AppIcon(icon: androidx.compose.ui.graphics.ImageBitmap?, label: String) {
-    val shape = RoundedCornerShape(IconBadgeDefaults.AppIconCorner)
-    val size = IconBadgeDefaults.AppIconSize
+    val shape = RoundedCornerShape(IconBadgeDefaults.CompactAppIconCorner)
+    val size = IconBadgeDefaults.CompactAppIconSize
     if (icon != null) {
         Image(
             bitmap = icon,
@@ -801,7 +746,7 @@ private fun AppIcon(icon: androidx.compose.ui.graphics.ImageBitmap?, label: Stri
         ) {
             Text(
                 text = label.take(1),
-                style = MaterialTheme.typography.titleMedium,
+                style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }

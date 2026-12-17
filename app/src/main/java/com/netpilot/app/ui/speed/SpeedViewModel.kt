@@ -153,40 +153,44 @@ class SpeedViewModel(private val container: AppContainer) : ViewModel() {
 
     fun setSpeedLimitEnabled(enabled: Boolean) {
         viewModelScope.launch {
-            container.networkSpeedCoordinator.clearGuardIfActive()
-            container.settingsRepository.setSpeedLimitEnabled(enabled)
+            container.networkSpeedCoordinator.writeSpeed(enabled = enabled)
         }
     }
 
     /** Enables shaping (using defaults if both limits are unlimited) and starts the VPN. */
     fun enableSpeedLimitAndStart() {
         viewModelScope.launch {
-            container.networkSpeedCoordinator.clearGuardIfActive()
             val settings = container.settingsRepository
             val download = settings.downloadLimitKbps.first()
             val upload = settings.uploadLimitKbps.first()
             if (download <= 0 && upload <= 0) {
-                settings.setDownloadLimitKbps(DEFAULT_KBPS)
-                settings.setUploadLimitKbps(DEFAULT_KBPS)
+                container.networkSpeedCoordinator.writeSpeed(
+                    enabled = true,
+                    downloadKbps = DEFAULT_KBPS,
+                    uploadKbps = DEFAULT_KBPS,
+                )
+            } else {
+                container.networkSpeedCoordinator.writeSpeed(enabled = true)
             }
-            settings.setSpeedLimitEnabled(true)
             container.vpnController.start()
         }
     }
 
     fun applyPreset(preset: SpeedPreset, startVpn: Boolean) {
         viewModelScope.launch {
-            container.networkSpeedCoordinator.clearGuardIfActive()
-            val settings = container.settingsRepository
             if (preset.downloadKbps <= 0 && preset.uploadKbps <= 0) {
-                settings.setDownloadLimitKbps(0)
-                settings.setUploadLimitKbps(0)
-                settings.setSpeedLimitEnabled(false)
+                container.networkSpeedCoordinator.writeSpeed(
+                    enabled = false,
+                    downloadKbps = 0,
+                    uploadKbps = 0,
+                )
                 return@launch
             }
-            settings.setDownloadLimitKbps(preset.downloadKbps.coerceIn(MIN_KBPS, MAX_KBPS))
-            settings.setUploadLimitKbps(preset.uploadKbps.coerceIn(MIN_KBPS, MAX_KBPS))
-            settings.setSpeedLimitEnabled(true)
+            container.networkSpeedCoordinator.writeSpeed(
+                enabled = true,
+                downloadKbps = sanitize(preset.downloadKbps),
+                uploadKbps = sanitize(preset.uploadKbps),
+            )
             if (startVpn) {
                 container.vpnController.start()
             }
@@ -195,17 +199,21 @@ class SpeedViewModel(private val container: AppContainer) : ViewModel() {
 
     fun setLimits(downloadKbps: Int, uploadKbps: Int) {
         viewModelScope.launch {
-            container.networkSpeedCoordinator.clearGuardIfActive()
-            val settings = container.settingsRepository
             val safeDownload = sanitize(downloadKbps)
             val safeUpload = sanitize(uploadKbps)
-            settings.setDownloadLimitKbps(safeDownload)
-            settings.setUploadLimitKbps(safeUpload)
             if (safeDownload <= 0 && safeUpload <= 0) {
                 // Both directions unlimited: same behaviour as the "بدون حدود" preset.
-                settings.setSpeedLimitEnabled(false)
-            } else if (!settings.speedLimitEnabled.first()) {
-                settings.setSpeedLimitEnabled(true)
+                container.networkSpeedCoordinator.writeSpeed(
+                    enabled = false,
+                    downloadKbps = 0,
+                    uploadKbps = 0,
+                )
+            } else {
+                container.networkSpeedCoordinator.writeSpeed(
+                    enabled = true,
+                    downloadKbps = safeDownload,
+                    uploadKbps = safeUpload,
+                )
             }
         }
     }
@@ -223,8 +231,10 @@ class SpeedViewModel(private val container: AppContainer) : ViewModel() {
                     else -> 0
                 }
                 if (target > 0) {
-                    settings.setDownloadLimitKbps(target)
-                    settings.setUploadLimitKbps(target)
+                    container.networkSpeedCoordinator.writeSpeed(
+                        downloadKbps = target,
+                        uploadKbps = target,
+                    )
                 }
             }
         }
@@ -258,11 +268,11 @@ class SpeedViewModel(private val container: AppContainer) : ViewModel() {
 
     fun applyNetworkRule(rule: NetworkSpeedRule, startVpnIfLimited: Boolean = false) {
         viewModelScope.launch {
-            container.networkSpeedCoordinator.clearGuardIfActive()
-            val settings = container.settingsRepository
-            settings.setDownloadLimitKbps(rule.downloadLimitKbps)
-            settings.setUploadLimitKbps(rule.uploadLimitKbps)
-            settings.setSpeedLimitEnabled(rule.speedLimitEnabled)
+            container.networkSpeedCoordinator.writeSpeed(
+                enabled = rule.speedLimitEnabled,
+                downloadKbps = rule.downloadLimitKbps,
+                uploadKbps = rule.uploadLimitKbps,
+            )
             if (startVpnIfLimited && rule.speedLimitEnabled) {
                 container.vpnController.start()
             }
@@ -275,8 +285,7 @@ class SpeedViewModel(private val container: AppContainer) : ViewModel() {
         }
     }
 
-    private fun sanitize(kbps: Int): Int =
-        if (kbps <= 0) 0 else kbps.coerceIn(MIN_KBPS, MAX_KBPS)
+    private fun sanitize(kbps: Int): Int = NetworkSpeedPolicy.sanitizeLimitKbps(kbps)
 
     class Factory(private val container: AppContainer) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
@@ -289,8 +298,6 @@ class SpeedViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     private companion object {
-        const val MIN_KBPS = 64
-        const val MAX_KBPS = 20_000
         const val DEFAULT_KBPS = 1_000
     }
 }

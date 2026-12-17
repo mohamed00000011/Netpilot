@@ -16,9 +16,6 @@ class SpeedRepositoryImpl(
 
     override fun observePresets(): Flow<List<SpeedPreset>> =
         dao.observeAll().map { entities -> entities.map { it.toDomain() } }
-
-    override suspend fun getPresets(): List<SpeedPreset> =
-        dao.getAll().map { it.toDomain() }
 }
 
 private fun SpeedPresetEntity.toDomain(): SpeedPreset = SpeedPreset(

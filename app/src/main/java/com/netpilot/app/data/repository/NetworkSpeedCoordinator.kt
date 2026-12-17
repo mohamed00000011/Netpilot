@@ -28,6 +28,13 @@ class NetworkSpeedCoordinator(
     private val notificationHelper: NotificationHelper,
 ) {
     private val mutex = Mutex()
+
+    /**
+     * Serializes every write to the speed settings (enabled / download / upload) between
+     * the user actions and the Wi-Fi Drop Guard, so two multi-key updates can never
+     * interleave into a mixed pair.
+     */
+    private val speedWriteMutex = Mutex()
     private val alertedKeys = ConcurrentHashMap.newKeySet<String>()
     @Volatile
     private var lastEvaluatedKey: String? = null
@@ -41,7 +48,7 @@ class NetworkSpeedCoordinator(
                 // Airplane mode / full disconnect ends any active Wi-Fi session so turning
                 // Mobile data on later does not falsely trigger Wi-Fi Drop Guard.
                 lastConnectedType = null
-                lastEvaluatedKey = null
+                speedWriteMutex.withLock { lastEvaluatedKey = null }
                 return
             }
 
@@ -64,97 +71,134 @@ class NetworkSpeedCoordinator(
             val rawId = networkStateProvider.currentIdentifier(type)
             val key = NetworkSpeedPolicy.buildNetworkKey(type, rawId)
 
-            var guardState = settingsRepository.wifiDropGuardState.first()
-            if (guardState.active && !guardEnabled) {
-                restorePreGuardSpeed(guardState)
-                guardState = WifiDropGuardState()
-            }
-            if (guardDecision is WifiDropGuardDecision.ActivateGuard) {
-                if (!guardState.active) {
-                    settingsRepository.setWifiDropGuardState(
-                        WifiDropGuardState(
-                            active = true,
-                            prevEnabled = settingsRepository.speedLimitEnabled.first(),
-                            prevDownloadKbps = settingsRepository.downloadLimitKbps.first(),
-                            prevUploadKbps = settingsRepository.uploadLimitKbps.first(),
-                        ),
-                    )
-                }
-                settingsRepository.setDownloadLimitKbps(guardDecision.limitKbps)
-                settingsRepository.setUploadLimitKbps(guardDecision.limitKbps)
-                settingsRepository.setSpeedLimitEnabled(true)
-                lastEvaluatedKey = key
-                notificationHelper.notifyWifiDropGuard()
-                return
-            }
-
-            if (key == null) {
-                if (guardState.active && type == NetworkType.WIFI) {
+            // The guard's state machine and the user's speed edits share this lock, so
+            // every multi-key write happens as one serialized unit.
+            speedWriteMutex.withLock {
+                var guardState = settingsRepository.wifiDropGuardState.first()
+                if (guardState.active && !guardEnabled) {
                     restorePreGuardSpeed(guardState)
+                    guardState = WifiDropGuardState()
                 }
-                lastEvaluatedKey = null
-                return
-            }
-            if (!forceReevaluate && key == lastEvaluatedKey) return
-            lastEvaluatedKey = key
+                if (guardDecision is WifiDropGuardDecision.ActivateGuard) {
+                    if (!guardState.active) {
+                        settingsRepository.setWifiDropGuardState(
+                            WifiDropGuardState(
+                                active = true,
+                                prevEnabled = settingsRepository.speedLimitEnabled.first(),
+                                prevDownloadKbps = settingsRepository.downloadLimitKbps.first(),
+                                prevUploadKbps = settingsRepository.uploadLimitKbps.first(),
+                            ),
+                        )
+                    }
+                    settingsRepository.setDownloadLimitKbps(guardDecision.limitKbps)
+                    settingsRepository.setUploadLimitKbps(guardDecision.limitKbps)
+                    settingsRepository.setSpeedLimitEnabled(true)
+                    lastEvaluatedKey = key
+                    notificationHelper.notifyWifiDropGuard()
+                    return
+                }
 
-            val existing = ruleRepository.getRule(key)
-            when (val decision = NetworkSpeedPolicy.evaluateNetworkChange(key, existing, alertedKeys)) {
-                is NetworkSpeedDecision.ApplyRule -> {
-                    // Do not let a delayed mobile capability/subId resolution overwrite an
-                    // active Wi-Fi Drop Guard while still on mobile data.
-                    if (guardState.active && type == NetworkType.MOBILE) return
-                    if (guardState.active) {
-                        settingsRepository.clearWifiDropGuardState()
-                    }
-                    val rule = decision.rule
-                    settingsRepository.setDownloadLimitKbps(rule.downloadLimitKbps)
-                    settingsRepository.setUploadLimitKbps(rule.uploadLimitKbps)
-                    settingsRepository.setSpeedLimitEnabled(rule.speedLimitEnabled)
-                }
-                is NetworkSpeedDecision.NotifyNewNetwork -> {
+                if (key == null) {
                     if (guardState.active && type == NetworkType.WIFI) {
                         restorePreGuardSpeed(guardState)
                     }
-                    if (!vpnActive || guardState.active) return
-                    val displayName = when (type) {
-                        NetworkType.WIFI -> rawId.trim()
-                        NetworkType.MOBILE -> networkStateProvider.mobileCarrierName()
-                            ?.takeIf { it.isNotBlank() }
-                            ?: rawId.trim()
-                    }
-                    val posted = notificationHelper.notifyNewNetworkSpeed(
-                        networkKey = decision.networkKey,
-                        displayName = displayName,
-                        networkType = type,
-                    )
-                    if (posted) {
-                        alertedKeys.add(decision.networkKey)
-                    }
+                    lastEvaluatedKey = null
+                    return
                 }
-                NetworkSpeedDecision.Ignore,
-                NetworkSpeedDecision.NoAction,
-                -> {
-                    if (guardState.active && type == NetworkType.WIFI) {
-                        restorePreGuardSpeed(guardState)
+                if (!forceReevaluate && key == lastEvaluatedKey) return
+                lastEvaluatedKey = key
+
+                val existing = ruleRepository.getRule(key)
+                when (val decision = NetworkSpeedPolicy.evaluateNetworkChange(key, existing, alertedKeys)) {
+                    is NetworkSpeedDecision.ApplyRule -> {
+                        // Do not let a delayed mobile capability/subId resolution overwrite an
+                        // active Wi-Fi Drop Guard while still on mobile data.
+                        if (guardState.active && type == NetworkType.MOBILE) return
+                        if (guardState.active) {
+                            settingsRepository.clearWifiDropGuardState()
+                        }
+                        val rule = decision.rule
+                        settingsRepository.setDownloadLimitKbps(rule.downloadLimitKbps)
+                        settingsRepository.setUploadLimitKbps(rule.uploadLimitKbps)
+                        settingsRepository.setSpeedLimitEnabled(rule.speedLimitEnabled)
+                    }
+                    is NetworkSpeedDecision.NotifyNewNetwork -> {
+                        if (guardState.active) {
+                            // Still on mobile: keep the active guard and do not send new-network alerts.
+                            if (type == NetworkType.MOBILE) return
+                            restorePreGuardSpeed(guardState)
+                            guardState = WifiDropGuardState()
+                        }
+                        if (!vpnActive) return
+                        val displayName = when (type) {
+                            NetworkType.WIFI -> rawId.trim()
+                            NetworkType.MOBILE -> networkStateProvider.mobileCarrierName()
+                                ?.takeIf { it.isNotBlank() }
+                                ?: rawId.trim()
+                        }
+                        val posted = notificationHelper.notifyNewNetworkSpeed(
+                            networkKey = decision.networkKey,
+                            displayName = displayName,
+                            networkType = type,
+                        )
+                        if (posted) {
+                            alertedKeys.add(decision.networkKey)
+                        }
+                    }
+                    NetworkSpeedDecision.Ignore,
+                    NetworkSpeedDecision.NoAction,
+                    -> {
+                        if (guardState.active && type == NetworkType.WIFI) {
+                            restorePreGuardSpeed(guardState)
+                        }
                     }
                 }
             }
         }
     }
 
-    /** Clears active Wi-Fi Drop Guard state when the user manually edits limits or disables it. */
-    suspend fun clearGuardIfActive() {
-        mutex.withLock {
-            if (settingsRepository.wifiDropGuardState.first().active) {
-                settingsRepository.clearWifiDropGuardState()
+    /**
+     * Serialized speed-settings write for user actions. Clears the Wi-Fi Drop Guard first
+     * (the user explicitly chose new values) and updates only the provided keys, so two
+     * actions can never interleave into a mixed download/upload pair.
+     */
+    suspend fun writeSpeed(
+        enabled: Boolean? = null,
+        downloadKbps: Int? = null,
+        uploadKbps: Int? = null,
+    ) {
+        speedWriteMutex.withLock {
+            clearGuardLocked()
+            if (downloadKbps != null) settingsRepository.setDownloadLimitKbps(downloadKbps)
+            if (uploadKbps != null) settingsRepository.setUploadLimitKbps(uploadKbps)
+            if (enabled != null) settingsRepository.setSpeedLimitEnabled(enabled)
+        }
+    }
+
+    /**
+     * Restores the speed saved before the Wi-Fi Drop Guard and clears it. Used when the
+     * user turns the guard feature off, so the temporary 64 Kbps throttle does not stay
+     * applied with no way to know the previous values.
+     */
+    suspend fun restoreGuardIfActive() {
+        speedWriteMutex.withLock {
+            val guardState = settingsRepository.wifiDropGuardState.first()
+            if (guardState.active) {
+                restorePreGuardSpeed(guardState)
                 notificationHelper.cancelWifiDropGuardNotification()
             }
         }
     }
 
+    private suspend fun clearGuardLocked() {
+        if (settingsRepository.wifiDropGuardState.first().active) {
+            settingsRepository.clearWifiDropGuardState()
+            notificationHelper.cancelWifiDropGuardNotification()
+        }
+    }
+
     suspend fun disableGuardLimit() {
-        mutex.withLock {
+        speedWriteMutex.withLock {
             settingsRepository.clearWifiDropGuardState()
             settingsRepository.setSpeedLimitEnabled(false)
             settingsRepository.setDownloadLimitKbps(0)
@@ -163,7 +207,7 @@ class NetworkSpeedCoordinator(
     }
 
     suspend fun switchToNormalMobileMode() {
-        mutex.withLock {
+        speedWriteMutex.withLock {
             settingsRepository.clearWifiDropGuardState()
             val type = networkStateProvider.currentType()
             if (type == NetworkType.MOBILE) {
@@ -184,6 +228,7 @@ class NetworkSpeedCoordinator(
         }
     }
 
+    /** Caller holds [speedWriteMutex]. Restores the pre-guard speed and clears the state. */
     private suspend fun restorePreGuardSpeed(guardState: WifiDropGuardState) {
         settingsRepository.clearWifiDropGuardState()
         settingsRepository.setDownloadLimitKbps(guardState.prevDownloadKbps)

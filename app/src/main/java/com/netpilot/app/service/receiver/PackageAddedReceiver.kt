@@ -5,10 +5,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import com.netpilot.app.NetpilotApp
-import com.netpilot.app.domain.model.FirewallMode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 /**
@@ -42,10 +40,6 @@ class PackageAddedReceiver : BroadcastReceiver() {
                                 updatedAt = System.currentTimeMillis(),
                             ),
                         )
-                    }
-                    val mode = container.settingsRepository.firewallMode.first()
-                    if (mode == FirewallMode.WHITELIST) {
-                        container.notificationHelper.notifyNewAppInstalled(info.label)
                     }
                 } else {
                     val stillInstalled = try {

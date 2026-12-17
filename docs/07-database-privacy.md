@@ -12,11 +12,11 @@
 | `allowWifi` | `Boolean` | السماح على الواي فاي |
 | `allowMobile` | `Boolean` | السماح على الموبايل داتا |
 | `blockBackground` | `Boolean` | حظر الاتصال في الخلفية (افتراضي `false`) |
-| `whitelistAllowed` | `Boolean` | سماح صريح في وضع `Whitelist` |
+| `whitelistAllowed` | `Boolean` | سماح صريح في وضع `Whitelist` (قديم — لا تستخدمه الواجهة الحالية) |
 | `isSystemApp` | `Boolean` | هل التطبيق من تطبيقات النظام |
 | `updatedAt` | `Long` | طابع زمني لآخر تعديل |
 
-> **ملاحظة وضع `Whitelist` / `Blacklist` وتحديث الـ `UID`:** يُحفظ الوضع العام (`FIREWALL_MODE`) في `DataStore`. في `Blacklist` يُسمح بالتطبيق في غياب صف، وفي `Whitelist` يُحظر في غياب صف سماح صريح (مع بذر استثناءات تلقائية قابلة للتعديل للخدمات النظامية الأساسية في `onCreate`: `com.android.systemui`, `com.android.providers.downloads`, `com.google.android.gms`, `com.android.vending`، بالإضافة إلى `UID 0`/`1000`/`1051`). عند التبديل بين الوضعين تبقى القواعد الصريحة محفوظة دون مسح. كما يُحدَّث `uid` عند `PACKAGE_ADDED`/`PACKAGE_REPLACED` ويُحذف الصف عند `PACKAGE_REMOVED` (`EXTRA_REPLACING == false`).
+> **ملاحظة تحديث الـ `UID`:** التطبيق يعمل دائماً بوضع «السماح للكل عدا المحظورين» (أُزيل اختيار الأوضاع في v1.0.19). يُسمح بالتطبيق في غياب صف، وتبقى استثناءات الخدمات النظامية الأساسية في المحرك: `com.android.systemui`, `com.android.providers.downloads`, `com.google.android.gms`, `com.android.vending`، بالإضافة إلى `UID 0`/`1000`/`1051`. يُحدَّث `uid` عند `PACKAGE_ADDED`/`PACKAGE_REPLACED` ويُحذف الصف عند `PACKAGE_REMOVED` (`EXTRA_REPLACING == false`).
 
 ### جدول 2: `data_packages` (باقات الإنترنت المتعددة)
 | العمود | النوع | الوصف |
@@ -76,14 +76,14 @@
 > **نافذة المزامنة v1.0.5 (`UsageSyncWindow`):**
 > - تبدأ مزامنة كل شبكة من `alignBucketStart(lastSyncMs)` (بداية حاوية الساعتين التي تحتوي آخر مزامنة) بدلاً من `lastSyncMs - OVERLAP_MS`.
 > - بذلك يُعاد استعلام `queryDetails` لكامل حاوية الساعتين الحالية قبل كتابة النتائج، فلا تبقى أجزاء قديمة من الحاوية بجانب القيم الجديدة.
-> - بعد قراءة `queryDetails` تُقرأ `querySummary` لنفس النافذة الزمنية دائماً (أولية أو تالية)، وتُضاف **فقط** الـ `UID` التي ظهرت في `querySummary` ولم تظهر إطلاقاً في `queryDetails` لنفس النافذة (مثل `UID_TETHERING` = `-5` على أجهزة تتجاهلها القراءة التفصيلية) عبر `UsageSampleReconciler`.
-> - لا تُضاف أي `UID` موجودة أصلاً في `queryDetails` حتى لا تتضاعف البايتات، ويُتجاهل `UID_ALL` (`-1`) دائماً.
+> - بعد قراءة `queryDetails` تُقرأ `querySummary` لنفس النافذة الزمنية دائماً (أولية أو تالية)، وتُقارن إجمالياتها بإجماليات التفاصيل لكل `UID` عبر `UsageSampleReconciler.reconcileDeficit`: يُضاف **الفارق فقط** (`Summary − Details`) فلا تُفقد بايتات `UID` ظهرت جزئياً في التفاصيل (مثل `UID_TETHERING` = `-5` على أجهزة تتجاهلها القراءة التفصيلية) ولا تتضاعف بايتات `UID` ظهرت كاملة.
+> - للنوافذ الطويلة تُقرأ الملخصات شريحة بشريحة وتُوزَّع فروقاتها على الشرائح عبر `applyDeficitBudget` بحد أقصى هو الفارق الكلي، ويُتجاهل `UID_ALL` (`-1`) دائماً.
 > - تُقصّ `bucket.startTimeStamp` إلى بداية النافذة عبر `UsageSyncWindow.clampToWindow(...)` قبل التجميع، لأن حذف الحاوية يستبدلها بالكامل (`deleteBucket` ثم `upsertAll`)، فأي بايت يُنسب لحاوية أقدم من النافذة كان سيُكتب فوق بياناتها القديمة ويُفقد.
 >
 > **منع تضاعف `networkIdentifier` التاريخي:**
 > - قبل كل كتابة، تُحذف صفوف الحاوية نفسها لنفس (`networkType` + `bucketStart`) عندما يكون الاستعلام عاماً (`subscriberId == null` مثل الواي فاي وبيانات الهاتف في API 29+)، وتُقيَّد بالمعرّف (`networkIdentifier`) فقط عند القراءة المفصولة للشريحتين عبر `subscriberId` في API 26–28، حتى لا تتضاعف الصفوف عند تبدّل `SSID` أو `SUB_<id>` أو تبديل الصلاحيات داخل الفترة نفسها.
 > - تُوزَّع حاويات `NetworkStatsManager` العابرة لحدود الساعتين بنسبة تداخلها على حاويات الساعتين الثابتة داخل `[startMs, nowMs)` حتى لا تتضاعف البايتات عند الحدود.
-> - تُنظَّف الصفوف التاريخية المكررة مرة واحدة لكل جلسة تشغيل عبر إبقاء أحدث صف لكل (`uid` + `packageName` + `networkType` + `bucketStart`) وحذف الباقي.
+> - تُنظَّف الصفوف التاريخية المكررة مرة واحدة لكل جلسة تشغيل عبر إبقاء أحدث صف لكل (`uid` + `packageName` + `networkType` + `networkIdentifier` + `bucketStart`) وحذف الباقي.
 > - استعلام العرض (v1.0.7) يجلب الصفوف عبر `getBetweenFiltered(alignBucketStart(startMs), endMs, networkType)` ثم يجمّعها في الذاكرة عبر `UsageWindowAggregator` بـ `packageName` فقط (مع `MIN(uid)`) لضمان مفتاح واحد لكل تطبيق في `LazyColumn`، ويدمج `MonitorListBuilder` أي صفوف متبقية بنفس المفتاح كحماية إضافية. هذا يحل محل استعلام `aggregateBetween` السابق.
 >
 > **محاذاة الحاويات وتوزين الحدود (v1.0.7):** الحاويات مقسمة كل ساعتين ببداية الحقبة (UTC)، بينما يبدأ اليوم/الدورة عند منتصف الليل المحلي. بدل إسقاط الحاوية المتداخلة أو احتسابها كاملةً في يومين، توزن كل حاوية بنسبة تداخلها مع النطاق في `UsageWindowAggregator` (للعرض في الرئيسية والمراقبة) وفي `PackageAttribution.sumBytes` (للباقات عند حدود الدورة)، مع مراعاة أن الحاوية الجارية تحمل بياناتها حتى `nowMs` فقط. ما زال التوزيع داخل الحاوية موحداً (تقديري) لأن `usage_snapshots` يخزن كل ساعتين.
@@ -131,6 +131,7 @@
 
 ### جدول 9: `network_speed_rules` (قواعد السرعة حسب الشبكة — v1.0.13)
 - أُضيف في إصدار قاعدة البيانات `version = 2` مع ترحيل صريح `Migration(1, 2)` (ممنوع `fallbackToDestructiveMigration`) وتصدير مخطط `2.json`.
+- يتحقق `NetpilotDatabaseMigrationTest` من تطابق SQL الترحيل مع المخطط المصدَّر `2.json` (الأعمدة والأنواع والقيد الأساسي) ومن أن الجدول غير موجود في `1.json`.
 - **يبقى هذا الجدول محفوظاً** عند تنفيذ «حذف كل سجلات الاستهلاك» (`deleteAllUsageLogs`).
 
 | العمود | النوع | الوصف |
@@ -149,7 +150,6 @@
 ## 2) مفاتيح `Preferences DataStore` (`netpilot_prefs`)
 | المفتاح | النوع | القيمة الافتراضية |
 |---|---|---|
-| `firewall_mode` | `String` | `"BLACKLIST"` |
 | `speed_limit_enabled` | `Boolean` | `false` |
 | `download_limit_kbps` | `Int` | `0` |
 | `upload_limit_kbps` | `Int` | `0` |
@@ -158,7 +158,7 @@
 | `auto_start_on_boot` | `Boolean` | `true` |
 | `anomaly_alerts_enabled` | `Boolean` | `true` |
 | `package_alerts_enabled` | `Boolean` | `true` |
-| `blocked_attempt_alerts_enabled` | `Boolean` | `true` |
+| `foreground_override_enabled` | `Boolean` | `false` |
 | `wifi_drop_guard_enabled` | `Boolean` | `true` |
 | `wifi_drop_guard_active` | `Boolean` | `false` |
 | `wifi_drop_guard_prev_enabled` | `Boolean` | `false` |
@@ -178,7 +178,7 @@
 4. **زر «حذف كل سجلات الاستهلاك»:**
    - يستحوذ على `TrafficSyncManager.syncMutex` لمنع تداخل `UsageSnapshotWorker` أثناء الحذف، ثم ينفذ `DELETE` شامل على `usage_snapshots`، `app_last_seen`، `anomaly_events`، `package_alert_logs`، و`traffic_sync_cursors` داخل `Transaction` واحدة، ويُسجل `logs_cleared_at_ms = System.currentTimeMillis()` في `DataStore` لمنع إعادة استيراد Buckets ما قبل الحذف، **مع الإبقاء على قواعد جدار الحماية وإعدادات الباقات الحالية** وتصفير `trackedDeltaBytes` فوراً عند الحذف.
 5. **تنبيه الاستهلاك غير المعتاد:**
-   - يعتمد كلياً على مقارنة استهلاك **الساعة الأخيرة** لكل تطبيق بـ **متوسط الساعة في آخر 7 أيام** المخزن محلياً في `usage_snapshots` (بحد أدنى `10 MB/ساعة`، وكشف القفزة عند تجاوز `3x` المتوسط الساعي، ومرور `>= 24` ساعة من `firstSeenAt`، وفترة تهدئة 6 ساعات مخزنة في `app_last_seen.lastAnomalyAlertAt`).
+   - يعتمد كلياً على مقارنة استهلاك **الساعة الأخيرة** لكل تطبيق بـ **متوسط الساعة في آخر 7 أيام** المخزن محلياً في `usage_snapshots` (بحد أدنى `10 MB/ساعة`، وكشف القفزة عند تجاوز `3x` المتوسط الساعي، ومرور `>= 24` ساعة من `firstSeenAt`، وفترة تهدئة 6 ساعات مخزنة في `app_last_seen.lastAnomalyAlertAt`). لا يُدرج حدث في `anomaly_events` ولا تُحدَّث `lastAnomalyAlertAt` إلا بعد نجاح عرض الإشعار، فلا تتكرر الأحداث عند تعطيل الإشعارات.
 6. **المحدّث الداخلي والخصوصية (`M6`):**
    - **الاستثناء الصريح والمحدود الوحيد للاتصال الصادر:** يجري التطبيق طلب قراءة فقط (`HTTPS GET`) لملف `version.json` من GitHub Releases (النطاقات الموثوقة: `github.com` / `objects.githubusercontent.com` / `release-assets.githubusercontent.com`) تلقائياً وبصمت عند فتح التطبيق والعودة للرئيسية بفاصل لا يقل عن 15 دقيقة من آخر فحص ناجح، وعند ضغط المستخدم يدوياً على «التحقق من التحديثات» أو «تنزيل وتثبيت» (وعندها فقط يُسمح بتنزيل ملف الـ `APK`).
    - **التحقق التلقائي الصامت:** لا يُرسل أي بيانات عن المستخدم أو الجهاز، ويُتجاهل الفشل بصمت عند انقطاع الإنترنت أو عدم وجود إصدار أحدث. وقت آخر فحص ناجح (`lastSuccessfulCheckElapsedMs`) ومهلة 15 دقيقة محفوظان في الذاكرة فقط بالزمن الرتيب (`elapsedRealtime`)؛ الفشل لا يبدأ المهلة فيُعاد الفحص تلقائياً، ولا توجد أي فحوصات دورية في الخلفية.
@@ -202,8 +202,6 @@
 
 ---
 
-## 6) خصوصية إشعارات محاولات الاتصال المحظورة (v1.0.10)
-- لا يُضاف أي جدول أو عمود جديد في `Room`؛ تُحفظ مهلة التهدئة والكتم (`BlockedAttemptAlertGate`) في الذاكرة فقط وتُفقد عند إغلاق العملية.
-- الإشعار يعرض اسم التطبيق الحقيقي ونوع الشبكة فقط دون عنوان IP أو منفذ أو وجهة الاتصال.
-- زر «سماح» يحدّث صف التطبيق الموجود في `firewall_rules` (أو ينشئ صفاً جديداً بالسماح على الشبكة الحالية و`whitelistAllowed = true`)؛ زر «رفض» لا يغير قاعدة الجدار ويكتفي بإلغاء الإشعار وكتم التنبيه مؤقتاً في الذاكرة.
-- مفتاح `blocked_attempt_alerts_enabled` يُخزَّن في `DataStore` ضمن `netpilot_prefs` فقط.
+## 6) حظر صامت بدون إشعارات (v1.0.10 ثم أُزيل الإشعار)
+- لا يُضاف أي جدول أو عمود جديد في `Room` لهذه الميزة، ولا يُحفظ أي سجل لمحاولات الاتصال المحظورة.
+- رفض الاتصال لا يعرض أي إشعار ولا يغيّر أي قاعدة؛ يبقى التطبيق محظوراً حتى يغيّر المستخدم القاعدة يدوياً من شاشة الجدار.

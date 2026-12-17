@@ -75,9 +75,11 @@ object PackageAttribution {
     }
 
     /**
-     * Package creation and manual reset are aligned down to the start of their 2-hour bucket
-     * so the current bucket is counted immediately. The cycle start is kept exact so the
-     * straddling bucket is weighted by [sumBytes] instead of being dropped or counted twice.
+     * Package creation is aligned down to the start of its 2-hour bucket so the current
+     * bucket is counted immediately. A manual cycle reset is kept EXACT: aligning it down
+     * would instantly re-add up to two hours of usage the user just discarded, making the
+     * counter jump back to the pre-reset value. [sumBytes] already weights a straddling
+     * bucket by the share of its span that falls after the effective start.
      */
     fun effectiveStartMs(
         cycleStartMs: Long,
@@ -85,8 +87,8 @@ object PackageAttribution {
         createdAt: Long,
     ): Long {
         val alignedCreatedAt = UsageAggregator.alignBucketStart(createdAt)
-        val alignedResetAt = cycleResetAt?.let { UsageAggregator.alignBucketStart(it) } ?: 0L
-        return maxOf(cycleStartMs, alignedResetAt, alignedCreatedAt)
+        val resetAt = cycleResetAt?.coerceAtLeast(0L) ?: 0L
+        return maxOf(cycleStartMs, resetAt, alignedCreatedAt)
     }
 
     fun cycleStartMs(

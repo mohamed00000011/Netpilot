@@ -49,7 +49,9 @@ object DisallowedPackagesSelector {
             groupPackages.remove(selfPackage)
             if (groupPackages.isEmpty()) continue
 
-            val allAllowedAlways = groupPackages.any { it in temporaryAllowedPackages } || groupPackages.all { packageName ->
+            val allAllowedAlways = groupPackages.any { it in temporaryAllowedPackages } ||
+                groupPackages.any { it in FirewallPolicy.DEFAULT_EXEMPT_PACKAGES } ||
+                groupPackages.all { packageName ->
                 packageNameAllowedAlways(
                     packageName = packageName,
                     uid = uid,

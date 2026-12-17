@@ -9,6 +9,7 @@ import android.net.ConnectivityManager
 import android.os.Build
 import android.telephony.SubscriptionManager
 import android.telephony.TelephonyManager
+import com.netpilot.app.domain.engine.ByteTotals
 import com.netpilot.app.domain.engine.UsageAggregator
 import com.netpilot.app.domain.engine.UsageSampleReconciler
 import com.netpilot.app.domain.engine.UsageSyncWindow
@@ -79,7 +80,8 @@ class SystemUsageCollector(
             }
 
             for (target in queryTargets(type)) {
-                val detailsUids = HashSet<Int>()
+                val detailsTotalsByUid = HashMap<Int, LongArray>()
+                val detailsTotalsBySlice = HashMap<Long, HashMap<Int, LongArray>>()
                 val stats: NetworkStats? = try {
                     statsManager.queryDetails(legacyType, target.subscriberId, startMs, nowMs)
                 } catch (_: SecurityException) {
@@ -99,7 +101,6 @@ class SystemUsageCollector(
                         val rx = bucket.rxBytes.takeIf { it > 0L } ?: 0L
                         val tx = bucket.txBytes.takeIf { it > 0L } ?: 0L
                         if (rx == 0L && tx == 0L) continue
-                        detailsUids += bucket.uid
                         val isBg = bucket.state != NetworkStats.Bucket.STATE_FOREGROUND
                         val shares = UsageSyncWindow.prorateToBuckets(
                             bucketStartMs = bucket.startTimeStamp,
@@ -120,6 +121,13 @@ class SystemUsageCollector(
                                 (tx.toDouble() * share.overlapMs.toDouble() / share.totalSpanMs.toDouble()).roundToLong()
                             }
                             if (rxShare <= 0L && txShare <= 0L) continue
+                            val totalAcc = detailsTotalsByUid.getOrPut(bucket.uid) { LongArray(2) }
+                            totalAcc[0] = ByteTotals.addSaturated(totalAcc[0], rxShare)
+                            totalAcc[1] = ByteTotals.addSaturated(totalAcc[1], txShare)
+                            val sliceMap = detailsTotalsBySlice.getOrPut(share.alignedBucketStart) { HashMap() }
+                            val sliceAcc = sliceMap.getOrPut(bucket.uid) { LongArray(2) }
+                            sliceAcc[0] = ByteTotals.addSaturated(sliceAcc[0], rxShare)
+                            sliceAcc[1] = ByteTotals.addSaturated(sliceAcc[1], txShare)
                             samples += sample(
                                 uid = bucket.uid,
                                 networkType = type,
@@ -146,7 +154,8 @@ class SystemUsageCollector(
                     networkIdentifier = target.identifier,
                     startMs = startMs,
                     nowMs = nowMs,
-                    detailsUids = detailsUids,
+                    detailsTotalsByUid = detailsTotalsByUid,
+                    detailsTotalsBySlice = detailsTotalsBySlice,
                     samples = samples,
                 )
                 if (!summaryOk) {
@@ -221,11 +230,15 @@ class SystemUsageCollector(
         networkIdentifier: String,
         startMs: Long,
         nowMs: Long,
-        detailsUids: Set<Int>,
+        detailsTotalsByUid: Map<Int, LongArray>,
+        detailsTotalsBySlice: Map<Long, Map<Int, LongArray>>,
         samples: MutableList<UsageAggregator.RawUsageSample>,
     ): Boolean {
         val summary = readSummary(statsManager, legacyType, subscriberId, startMs, nowMs) ?: return false
-        val missing = UsageSampleReconciler.missingUids(detailsUids, summary)
+        val overallDetails = detailsTotalsByUid.mapValues { (uid, bytes) ->
+            UsageSampleReconciler.SummaryUsage(uid = uid, rxBytes = bytes[0], txBytes = bytes[1])
+        }
+        val missing = UsageSampleReconciler.reconcileDeficit(overallDetails, summary)
         if (missing.isEmpty()) return true
 
         val slices = UsageSyncWindow.slices(startMs, nowMs, bucketMs)
@@ -244,7 +257,7 @@ class SystemUsageCollector(
             return true
         }
 
-        val missingUids = missing.mapTo(HashSet()) { it.uid }
+        val sliceDeficits = ArrayList<UsageSampleReconciler.SliceDeficit>()
         for (slice in slices) {
             val sliceSummary = readSummary(statsManager, legacyType, subscriberId, slice.startMs, slice.endMs)
             if (sliceSummary == null) {
@@ -252,18 +265,27 @@ class SystemUsageCollector(
                 // summary-only bytes; retry the whole window on the next sync instead.
                 return false
             }
-            for (entry in UsageSampleReconciler.aggregateByUid(sliceSummary)) {
-                if (entry.uid !in missingUids) continue
-                samples += sample(
-                    uid = entry.uid,
-                    networkType = networkType,
-                    networkIdentifier = networkIdentifier,
-                    timestampMs = slice.startMs,
-                    isBackground = false,
-                    rxBytes = entry.rxBytes,
-                    txBytes = entry.txBytes,
+            val alignedSliceStart = UsageSyncWindow.alignBucketStart(slice.startMs, bucketMs)
+            val sliceDetails = detailsTotalsBySlice[alignedSliceStart].orEmpty().mapValues { (uid, bytes) ->
+                UsageSampleReconciler.SummaryUsage(uid = uid, rxBytes = bytes[0], txBytes = bytes[1])
+            }
+            for (entry in UsageSampleReconciler.reconcileDeficit(sliceDetails, sliceSummary)) {
+                sliceDeficits += UsageSampleReconciler.SliceDeficit(
+                    bucketStartMs = slice.startMs,
+                    usage = entry,
                 )
             }
+        }
+        for (slice in UsageSampleReconciler.applyDeficitBudget(missing, sliceDeficits)) {
+            samples += sample(
+                uid = slice.usage.uid,
+                networkType = networkType,
+                networkIdentifier = networkIdentifier,
+                timestampMs = slice.bucketStartMs,
+                isBackground = false,
+                rxBytes = slice.usage.rxBytes,
+                txBytes = slice.usage.txBytes,
+            )
         }
         return true
     }
@@ -295,7 +317,9 @@ class SystemUsageCollector(
                 )
             }
         } catch (_: RuntimeException) {
-            // Return whatever was read so a partially readable summary still helps.
+            // A partial summary must not look like a complete window: return null so the
+            // network stays failed and its cursor retries the whole window.
+            return null
         } finally {
             closeQuietly(summary)
         }

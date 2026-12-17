@@ -12,6 +12,7 @@ class QuickSetupPlannerTest {
         ignoresBatteryOptimizations = true,
         hasVpnPermission = true,
         hasUsageAccess = true,
+        hasLocationPermission = true,
     )
 
     @Test
@@ -27,12 +28,14 @@ class QuickSetupPlannerTest {
             ignoresBatteryOptimizations = false,
             hasVpnPermission = false,
             hasUsageAccess = false,
+            hasLocationPermission = false,
         )
         assertEquals(
             listOf(
                 QuickSetupStep.NOTIFICATIONS,
                 QuickSetupStep.BATTERY_OPTIMIZATION,
                 QuickSetupStep.VPN_PERMISSION,
+                QuickSetupStep.LOCATION,
                 QuickSetupStep.USAGE_ACCESS,
             ),
             QuickSetupPlanner.missingSteps(state),
@@ -47,10 +50,12 @@ class QuickSetupPlannerTest {
             ignoresBatteryOptimizations = false,
             hasVpnPermission = true,
             hasUsageAccess = false,
+            hasLocationPermission = false,
         )
         assertEquals(
             listOf(
                 QuickSetupStep.BATTERY_OPTIMIZATION,
+                QuickSetupStep.LOCATION,
                 QuickSetupStep.USAGE_ACCESS,
             ),
             QuickSetupPlanner.missingSteps(state),
@@ -71,5 +76,8 @@ class QuickSetupPlannerTest {
         assertFalse(QuickSetupPlanner.shouldAutoStartVpn(enabled.copy(vpnPermissionGranted = false)))
         assertFalse(QuickSetupPlanner.shouldAutoStartVpn(enabled.copy(vpnRunning = true)))
         assertFalse(QuickSetupPlanner.shouldAutoStartVpn(enabled.copy(manuallyStoppedInSession = true)))
+        // A previous user stop or revocation by another VPN app must not be overridden.
+        assertFalse(QuickSetupPlanner.shouldAutoStartVpn(enabled.copy(stoppedByUser = true)))
+        assertFalse(QuickSetupPlanner.shouldAutoStartVpn(enabled.copy(revokedByAnotherVpn = true)))
     }
 }

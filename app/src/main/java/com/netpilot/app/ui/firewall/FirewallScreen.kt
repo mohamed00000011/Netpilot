@@ -8,14 +8,12 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -32,9 +30,16 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
@@ -44,23 +49,28 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -70,7 +80,6 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -81,10 +90,8 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.netpilot.app.NetpilotApp
 import com.netpilot.app.R
 import com.netpilot.app.data.system.PermissionHelper
-import com.netpilot.app.domain.model.AppCategory
-import com.netpilot.app.domain.model.FirewallMode
+import com.netpilot.app.domain.engine.FirewallPolicy
 import com.netpilot.app.service.vpn.VpnStopReason
-import com.netpilot.app.ui.components.CategoryFilterRow
 import com.netpilot.app.ui.components.EmptyState
 import com.netpilot.app.ui.components.ErrorBanner
 import com.netpilot.app.ui.components.HeroCard
@@ -101,6 +108,7 @@ import com.netpilot.app.ui.theme.HeroSuccessText
 import com.netpilot.app.ui.theme.HeroWarningText
 import com.netpilot.app.ui.theme.NavyDeep
 import com.netpilot.app.ui.theme.statusColors
+import kotlinx.coroutines.delay
 
 @Composable
 fun FirewallScreen() {
@@ -149,14 +157,14 @@ fun FirewallScreen() {
             }
         },
         onOpenUsageSettings = { PermissionHelper.openUsageAccessSettings(context) },
-        onMode = viewModel::setMode,
         onQuery = viewModel::setQuery,
         onFilter = viewModel::setFilter,
-        onCategory = viewModel::setCategory,
-        onCategoryMobileAllowed = viewModel::setCategoryMobileAllowed,
-        onToggleWifi = viewModel::toggleWifi,
-        onToggleMobile = viewModel::toggleMobile,
-        onToggleBackground = viewModel::toggleBlockBackground,
+        onPolicy = viewModel::setNetworkPolicy,
+        onBackgroundBlock = viewModel::setBackgroundBlock,
+        onAllowAll = viewModel::allowAllApps,
+        onBlockAll = viewModel::blockAllApps,
+        onBlockBackgroundAll = viewModel::blockAllBackground,
+        onSmartControl = viewModel::smartControl,
         onRetryLoad = viewModel::retryLoad,
     )
 }
@@ -166,14 +174,14 @@ private fun FirewallContent(
     state: FirewallUiState,
     onToggleVpn: () -> Unit,
     onOpenUsageSettings: () -> Unit,
-    onMode: (FirewallMode) -> Unit,
     onQuery: (String) -> Unit,
     onFilter: (FirewallFilter) -> Unit,
-    onCategory: (AppCategory?) -> Unit,
-    onCategoryMobileAllowed: (Boolean) -> Unit,
-    onToggleWifi: (String) -> Unit,
-    onToggleMobile: (String) -> Unit,
-    onToggleBackground: (String) -> Unit,
+    onPolicy: (String, Boolean, Boolean) -> Unit,
+    onBackgroundBlock: (String, Boolean) -> Unit,
+    onAllowAll: () -> Unit,
+    onBlockAll: () -> Unit,
+    onBlockBackgroundAll: () -> Unit,
+    onSmartControl: () -> Unit,
     onRetryLoad: () -> Unit,
 ) {
     LazyColumn(
@@ -201,11 +209,12 @@ private fun FirewallContent(
         item {
             RulesControlsCard(
                 state = state,
-                onMode = onMode,
                 onQuery = onQuery,
                 onFilter = onFilter,
-                onCategory = onCategory,
-                onCategoryMobileAllowed = onCategoryMobileAllowed,
+                onAllowAll = onAllowAll,
+                onBlockAll = onBlockAll,
+                onBlockBackgroundAll = onBlockBackgroundAll,
+                onSmartControl = onSmartControl,
             )
         }
 
@@ -243,9 +252,12 @@ private fun FirewallContent(
                 ) { row ->
                     FirewallAppRow(
                         row = row,
-                        onToggleWifi = { onToggleWifi(row.packageName) },
-                        onToggleMobile = { onToggleMobile(row.packageName) },
-                        onToggleBackground = { onToggleBackground(row.packageName) },
+                        onPolicy = { allowWifi, allowMobile ->
+                            onPolicy(row.packageName, allowWifi, allowMobile)
+                        },
+                        onBackgroundBlock = { blocked ->
+                            onBackgroundBlock(row.packageName, blocked)
+                        },
                     )
                 }
             }
@@ -374,60 +386,63 @@ private fun UsagePermissionCard(onOpenSettings: () -> Unit) {
             }
         }
         Spacer(Modifier.height(8.dp))
-        TextButton(onClick = onOpenSettings) {
+        Button(onClick = onOpenSettings) {
+            Icon(
+                imageVector = Icons.Filled.Settings,
+                contentDescription = null,
+                modifier = Modifier.size(16.dp),
+            )
+            Spacer(Modifier.width(6.dp))
             Text(stringResource(R.string.firewall_usage_open))
         }
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun RulesControlsCard(
     state: FirewallUiState,
-    onMode: (FirewallMode) -> Unit,
     onQuery: (String) -> Unit,
     onFilter: (FirewallFilter) -> Unit,
-    onCategory: (AppCategory?) -> Unit,
-    onCategoryMobileAllowed: (Boolean) -> Unit,
+    onAllowAll: () -> Unit,
+    onBlockAll: () -> Unit,
+    onBlockBackgroundAll: () -> Unit,
+    onSmartControl: () -> Unit,
 ) {
+    var filtersExpanded by rememberSaveable { mutableStateOf(false) }
+    var hintRes by remember { mutableStateOf<Int?>(null) }
+    var hintTick by remember { mutableStateOf(0) }
+    LaunchedEffect(hintTick) {
+        if (hintRes != null) {
+            delay(4_000L)
+            hintRes = null
+        }
+    }
+    val filtersStateText = stringResource(
+        if (filtersExpanded) R.string.common_state_expanded else R.string.common_state_collapsed,
+    )
+    val colors = statusColors
     NetpilotCard(
         modifier = Modifier.animateContentSize(),
         contentPadding = PaddingValues(12.dp),
     ) {
         SectionHeader(
             title = stringResource(R.string.firewall_rules_title),
-            icon = Icons.Filled.Settings,
+            iconRes = R.drawable.ic_shield,
         )
         Spacer(Modifier.height(8.dp))
-        Text(
-            text = stringResource(R.string.firewall_mode_title),
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(bottom = 4.dp),
-        )
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            ModeOption(
-                label = stringResource(R.string.firewall_mode_blacklist),
-                selected = state.mode == FirewallMode.BLACKLIST,
-                onClick = { onMode(FirewallMode.BLACKLIST) },
-                modifier = Modifier.weight(1f),
-            )
-            ModeOption(
-                label = stringResource(R.string.firewall_mode_whitelist),
-                selected = state.mode == FirewallMode.WHITELIST,
-                onClick = { onMode(FirewallMode.WHITELIST) },
-                modifier = Modifier.weight(1f),
-            )
+        val clearQueryIcon: (@Composable () -> Unit)? = if (state.query.isNotEmpty()) {
+            {
+                IconButton(onClick = { onQuery("") }) {
+                    Icon(
+                        imageVector = Icons.Filled.Close,
+                        contentDescription = stringResource(R.string.common_clear_search),
+                    )
+                }
+            }
+        } else {
+            null
         }
-        Text(
-            text = stringResource(R.string.firewall_mode_note),
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(top = 6.dp),
-        )
-        Spacer(Modifier.height(8.dp))
         OutlinedTextField(
             value = state.query,
             onValueChange = onQuery,
@@ -436,61 +451,141 @@ private fun RulesControlsCard(
             leadingIcon = {
                 Icon(imageVector = Icons.Filled.Search, contentDescription = null)
             },
+            trailingIcon = clearQueryIcon,
             singleLine = true,
             shape = RoundedCornerShape(14.dp),
         )
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(top = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                .defaultMinSize(minHeight = 48.dp)
+                .semantics { stateDescription = filtersStateText }
+                .clickable { filtersExpanded = !filtersExpanded },
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            val options = listOf(
-                FirewallFilter.ALL to stringResource(R.string.firewall_filter_all),
-                FirewallFilter.BLOCKED to stringResource(R.string.firewall_filter_blocked),
-                FirewallFilter.SYSTEM to stringResource(R.string.firewall_filter_system),
-            )
-            options.forEach { (option, label) ->
-                FilterChip(
-                    selected = state.filter == option,
-                    onClick = { onFilter(option) },
-                    label = { Text(label) },
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = stringResource(R.string.firewall_filters_title),
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
                 )
-            }
-        }
-        CategoryFilterRow(
-            selected = state.selectedCategory,
-            onSelect = onCategory,
-            modifier = Modifier.padding(top = 4.dp),
-        )
-        AnimatedVisibility(visible = state.selectedCategory != null) {
-            @OptIn(ExperimentalLayoutApi::class)
-            FlowRow(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                FilledTonalButton(
-                    onClick = { onCategoryMobileAllowed(false) },
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                ) {
+                val summaryParts = buildList {
+                    if (state.filter != FirewallFilter.ALL) add(stringResource(state.filter.labelRes()))
+                }
+                if (summaryParts.isNotEmpty()) {
                     Text(
-                        text = stringResource(R.string.firewall_category_block_mobile),
-                        maxLines = 2,
+                        text = summaryParts.joinToString(" • "),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                OutlinedButton(
-                    onClick = { onCategoryMobileAllowed(true) },
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+            }
+            Icon(
+                imageVector = if (filtersExpanded) {
+                    Icons.Filled.KeyboardArrowUp
+                } else {
+                    Icons.Filled.KeyboardArrowDown
+                },
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        AnimatedVisibility(visible = filtersExpanded) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                FirewallFilter.entries.forEach { option ->
+                    FilterChip(
+                        selected = state.filter == option,
+                        onClick = { onFilter(option) },
+                        label = { Text(stringResource(option.labelRes())) },
+                    )
+                }
+            }
+        }
+        FlowRow(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            BulkActionButton(
+                label = stringResource(R.string.firewall_bulk_allow_all),
+                icon = Icons.Filled.Check,
+                containerColor = colors.successContainer,
+                contentColor = colors.onSuccessContainer,
+                enabled = !state.isLoading,
+                onClick = {
+                    onAllowAll()
+                    hintRes = R.string.firewall_action_allow_all_hint
+                    hintTick++
+                },
+            )
+            BulkActionButton(
+                label = stringResource(R.string.firewall_bulk_block_all),
+                icon = Icons.Filled.Close,
+                containerColor = colors.dangerContainer,
+                contentColor = colors.onDangerContainer,
+                enabled = !state.isLoading,
+                onClick = {
+                    onBlockAll()
+                    hintRes = R.string.firewall_action_block_all_hint
+                    hintTick++
+                },
+            )
+            BulkActionButton(
+                label = stringResource(R.string.firewall_bulk_block_background_all),
+                icon = Icons.Filled.Lock,
+                containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                enabled = !state.isLoading,
+                onClick = {
+                    onBlockBackgroundAll()
+                    hintRes = R.string.firewall_action_block_background_hint
+                    hintTick++
+                },
+            )
+            BulkActionButton(
+                label = stringResource(R.string.firewall_bulk_smart_control),
+                icon = Icons.Filled.CheckCircle,
+                containerColor = MaterialTheme.colorScheme.primaryContainer,
+                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                enabled = !state.isLoading,
+                onClick = {
+                    onSmartControl()
+                    hintRes = R.string.firewall_action_smart_hint
+                    hintTick++
+                },
+            )
+        }
+        hintRes?.let { res ->
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 8.dp),
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.secondaryContainer,
+                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    Icon(
+                        imageVector = Icons.Filled.Info,
+                        contentDescription = null,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
                     Text(
-                        text = stringResource(R.string.firewall_category_allow_mobile),
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
+                        text = stringResource(res),
+                        style = MaterialTheme.typography.labelSmall,
                     )
                 }
             }
@@ -499,269 +594,289 @@ private fun RulesControlsCard(
 }
 
 @Composable
-private fun ModeOption(
+private fun BulkActionButton(
     label: String,
-    selected: Boolean,
+    icon: ImageVector,
+    containerColor: Color,
+    contentColor: Color,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
 ) {
-    val container by animateColorAsState(
-        targetValue = if (selected) {
-            MaterialTheme.colorScheme.primaryContainer
-        } else {
-            MaterialTheme.colorScheme.surfaceVariant
-        },
-        animationSpec = tween(300),
-        label = "modeContainer",
-    )
-    val content by animateColorAsState(
-        targetValue = if (selected) {
-            MaterialTheme.colorScheme.onPrimaryContainer
-        } else {
-            MaterialTheme.colorScheme.onSurfaceVariant
-        },
-        animationSpec = tween(300),
-        label = "modeContent",
-    )
-    Surface(
-        modifier = modifier
-            .defaultMinSize(minHeight = 48.dp)
-            .clip(RoundedCornerShape(12.dp))
-            .semantics {
-                role = Role.RadioButton
-                this.selected = selected
-            }
-            .clickable(onClick = onClick),
-        color = container,
-        contentColor = content,
-        shape = RoundedCornerShape(12.dp),
-        border = BorderStroke(
-            1.dp,
-            if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
+    FilledTonalButton(
+        onClick = onClick,
+        enabled = enabled,
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+        colors = ButtonDefaults.filledTonalButtonColors(
+            containerColor = containerColor,
+            contentColor = contentColor,
         ),
     ) {
-        Box(
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                textAlign = TextAlign.Center,
-            )
-        }
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            modifier = Modifier.size(16.dp),
+        )
+        Spacer(Modifier.width(6.dp))
+        Text(
+            text = label,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 
 @Composable
 private fun FirewallAppRow(
     row: FirewallAppRowUi,
-    onToggleWifi: () -> Unit,
-    onToggleMobile: () -> Unit,
-    onToggleBackground: () -> Unit,
+    onPolicy: (Boolean, Boolean) -> Unit,
+    onBackgroundBlock: (Boolean) -> Unit,
 ) {
+    var expanded by rememberSaveable(row.packageName) { mutableStateOf(false) }
+    val colors = statusColors
+    val rowStateText = stringResource(
+        if (expanded) R.string.common_state_expanded else R.string.common_state_collapsed,
+    )
     NetpilotCard(
         modifier = Modifier.animateContentSize(),
-        contentPadding = PaddingValues(14.dp),
+        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .defaultMinSize(minHeight = 48.dp)
+                .semantics { stateDescription = rowStateText }
+                .clickable { expanded = !expanded },
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             AppIcon(row)
-            Spacer(Modifier.width(12.dp))
-            Row(
+            Spacer(Modifier.width(2.dp))
+            Icon(
+                imageVector = if (expanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(20.dp),
+            )
+            Spacer(Modifier.width(6.dp))
+            Text(
+                text = row.label,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = row.label,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false),
+            )
+            if (row.isSystemApp) {
+                Spacer(Modifier.width(6.dp))
+                TagBadge(text = stringResource(R.string.firewall_badge_system))
+            }
+            val blockedWifi = !row.allowWifi
+            val blockedMobile = !row.allowMobile
+            if (blockedWifi || blockedMobile) {
+                Spacer(Modifier.width(6.dp))
+                TagBadge(
+                    text = stringResource(
+                        when {
+                            blockedWifi && blockedMobile -> R.string.firewall_badge_blocked
+                            blockedWifi -> R.string.firewall_badge_wifi_blocked
+                            else -> R.string.firewall_badge_mobile_blocked
+                        },
+                    ),
+                    containerColor = colors.dangerContainer,
+                    contentColor = colors.onDangerContainer,
                 )
-                if (row.isSystemApp) {
-                    Spacer(Modifier.width(6.dp))
-                    TagBadge(text = stringResource(R.string.firewall_badge_system))
-                }
+            }
+            if (row.blockBackground) {
+                Spacer(Modifier.width(6.dp))
+                Icon(
+                    imageVector = Icons.Filled.Lock,
+                    contentDescription = stringResource(R.string.firewall_toggle_background),
+                    tint = colors.warning,
+                    modifier = Modifier.size(13.dp),
+                )
             }
         }
-
-        Spacer(Modifier.height(10.dp))
-        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-            val compact = maxWidth < 300.dp || LocalDensity.current.fontScale >= 1.3f
-            if (compact) {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        WifiTogglePill(row, onToggleWifi, Modifier.weight(1f))
-                        MobileTogglePill(row, onToggleMobile, Modifier.weight(1f))
-                    }
-                    BackgroundTogglePill(row, onToggleBackground, Modifier.fillMaxWidth())
-                }
-            } else {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    WifiTogglePill(row, onToggleWifi, Modifier.weight(1f))
-                    MobileTogglePill(row, onToggleMobile, Modifier.weight(1f))
-                    BackgroundTogglePill(row, onToggleBackground, Modifier.weight(1f))
-                }
+        AnimatedVisibility(visible = expanded) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .selectableGroup()
+                    .padding(bottom = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                val wifi = row.allowWifi
+                val mobile = row.allowMobile
+                NetworkPolicyOption(
+                    label = stringResource(R.string.firewall_option_allow_both),
+                    wifiAllowed = true,
+                    mobileAllowed = true,
+                    selected = wifi && mobile,
+                    onClick = { onPolicy(true, true) },
+                )
+                NetworkPolicyOption(
+                    label = stringResource(R.string.firewall_option_block_wifi),
+                    wifiAllowed = false,
+                    mobileAllowed = true,
+                    selected = !wifi && mobile,
+                    onClick = { onPolicy(false, true) },
+                )
+                NetworkPolicyOption(
+                    label = stringResource(R.string.firewall_option_block_mobile),
+                    wifiAllowed = true,
+                    mobileAllowed = false,
+                    selected = wifi && !mobile,
+                    onClick = { onPolicy(true, false) },
+                )
+                NetworkPolicyOption(
+                    label = stringResource(R.string.firewall_option_block_both),
+                    wifiAllowed = false,
+                    mobileAllowed = false,
+                    selected = !wifi && !mobile,
+                    onClick = { onPolicy(false, false) },
+                )
+                HorizontalDivider(
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                    color = MaterialTheme.colorScheme.outlineVariant,
+                )
+                BackgroundBlockOption(
+                    selected = row.blockBackground,
+                    // Always-exempt system services are allowed by the engine no matter
+                    // what, so the switch would only lie to the user.
+                    enabled = row.packageName !in FirewallPolicy.DEFAULT_EXEMPT_PACKAGES &&
+                        row.uid !in FirewallPolicy.DEFAULT_EXEMPT_UIDS,
+                    onClick = { onBackgroundBlock(!row.blockBackground) },
+                )
             }
         }
     }
 }
 
 @Composable
-private fun WifiTogglePill(
-    row: FirewallAppRowUi,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    TogglePill(
-        label = stringResource(R.string.firewall_toggle_wifi),
-        status = stringResource(
-            if (row.allowWifi) R.string.firewall_state_allowed else R.string.firewall_state_blocked,
-        ),
-        active = row.allowWifi,
-        activeMeansAllowed = true,
-        iconRes = R.drawable.ic_wifi,
-        onClick = onClick,
-        modifier = modifier,
-    )
-}
-
-@Composable
-private fun MobileTogglePill(
-    row: FirewallAppRowUi,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    TogglePill(
-        label = stringResource(R.string.firewall_toggle_mobile),
-        status = stringResource(
-            if (row.allowMobile) R.string.firewall_state_allowed else R.string.firewall_state_blocked,
-        ),
-        active = row.allowMobile,
-        activeMeansAllowed = true,
-        iconRes = R.drawable.ic_mobile,
-        onClick = onClick,
-        modifier = modifier,
-    )
-}
-
-@Composable
-private fun BackgroundTogglePill(
-    row: FirewallAppRowUi,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    TogglePill(
-        label = stringResource(R.string.firewall_toggle_background),
-        status = stringResource(
-            if (row.blockBackground) R.string.firewall_state_enabled else R.string.firewall_state_disabled,
-        ),
-        active = row.blockBackground,
-        activeMeansAllowed = false,
-        iconRes = null,
-        iconVector = Icons.Filled.Lock,
-        onClick = onClick,
-        modifier = modifier,
-    )
-}
-
-@Composable
-private fun TogglePill(
+private fun NetworkPolicyOption(
     label: String,
-    status: String,
-    active: Boolean,
-    activeMeansAllowed: Boolean,
-    iconRes: Int?,
+    wifiAllowed: Boolean,
+    mobileAllowed: Boolean,
+    selected: Boolean,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-    iconVector: androidx.compose.ui.graphics.vector.ImageVector? = null,
 ) {
-    val colors = statusColors
-    val container by animateColorAsState(
-        targetValue = when {
-            activeMeansAllowed && active -> colors.successContainer
-            activeMeansAllowed && !active -> colors.dangerContainer
-            !activeMeansAllowed && active -> colors.dangerContainer
-            else -> MaterialTheme.colorScheme.surfaceVariant
-        },
-        animationSpec = tween(300),
-        label = "pillContainer",
-    )
-    val content by animateColorAsState(
-        targetValue = when {
-            activeMeansAllowed && active -> colors.onSuccessContainer
-            activeMeansAllowed && !active -> colors.onDangerContainer
-            !activeMeansAllowed && active -> colors.onDangerContainer
-            else -> MaterialTheme.colorScheme.onSurfaceVariant
-        },
-        animationSpec = tween(300),
-        label = "pillContent",
-    )
-    Surface(
-        modifier = modifier
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(
+                if (selected) {
+                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+                } else {
+                    Color.Transparent
+                },
+            )
+            .clickable(onClick = onClick)
             .defaultMinSize(minHeight = 48.dp)
-            .clip(RoundedCornerShape(12.dp))
+            .padding(horizontal = 8.dp, vertical = 6.dp)
             .semantics {
-                role = Role.Switch
-                stateDescription = "$label: $status"
-            }
-            .clickable(onClick = onClick),
-        color = container,
-        contentColor = content,
-        shape = RoundedCornerShape(12.dp),
+                role = Role.RadioButton
+                this.selected = selected
+            },
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Column(
-            modifier = Modifier
-                .defaultMinSize(minHeight = 48.dp)
-                .padding(horizontal = 4.dp, vertical = 6.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center,
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                if (iconRes != null) {
-                    Icon(
-                        painter = painterResource(iconRes),
-                        contentDescription = null,
-                        modifier = Modifier.size(14.dp),
-                    )
-                } else if (iconVector != null) {
-                    Icon(
-                        imageVector = iconVector,
-                        contentDescription = null,
-                        modifier = Modifier.size(14.dp),
-                    )
-                }
-                Spacer(Modifier.width(3.dp))
-                Text(
-                    text = label,
-                    style = MaterialTheme.typography.labelSmall,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            Text(
-                text = status,
-                style = MaterialTheme.typography.labelSmall,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+        NetworkStateMark(iconRes = R.drawable.ic_wifi, allowed = wifiAllowed)
+        Spacer(Modifier.width(3.dp))
+        NetworkStateMark(iconRes = R.drawable.ic_mobile, allowed = mobileAllowed)
+        Spacer(Modifier.width(8.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        if (selected) {
+            Icon(
+                imageVector = Icons.Filled.CheckCircle,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(16.dp),
             )
         }
     }
 }
 
+/** Independent fifth option: block this app's traffic while it is in the background. */
+@Composable
+private fun BackgroundBlockOption(
+    selected: Boolean,
+    onClick: () -> Unit,
+    enabled: Boolean = true,
+) {
+    val colors = statusColors
+    val tint = if (selected) colors.danger else MaterialTheme.colorScheme.onSurfaceVariant
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (selected) colors.dangerContainer.copy(alpha = 0.45f) else Color.Transparent)
+            .toggleable(value = selected, enabled = enabled, role = Role.Switch, onValueChange = { onClick() })
+            .defaultMinSize(minHeight = 48.dp)
+            .padding(horizontal = 8.dp, vertical = 6.dp)
+            .alpha(if (enabled) 1f else 0.5f),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            imageVector = Icons.Filled.Lock,
+            contentDescription = null,
+            tint = tint,
+            modifier = Modifier.size(14.dp),
+        )
+        Spacer(Modifier.width(8.dp))
+        Text(
+            text = stringResource(R.string.firewall_option_block_background),
+            style = MaterialTheme.typography.labelMedium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        if (selected) {
+            Icon(
+                imageVector = Icons.Filled.CheckCircle,
+                contentDescription = null,
+                tint = colors.danger,
+                modifier = Modifier.size(16.dp),
+            )
+        }
+    }
+}
+
+/** Small network icon with a green check (allowed) or red cross (blocked) mark. */
+@Composable
+private fun NetworkStateMark(iconRes: Int, allowed: Boolean) {
+    val colors = statusColors
+    val tint = if (allowed) colors.success else colors.danger
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Icon(
+            painter = painterResource(iconRes),
+            contentDescription = null,
+            tint = tint,
+            modifier = Modifier.size(14.dp),
+        )
+        Icon(
+            imageVector = if (allowed) Icons.Filled.Check else Icons.Filled.Close,
+            contentDescription = null,
+            tint = tint,
+            modifier = Modifier.size(10.dp),
+        )
+    }
+}
+
+private fun FirewallFilter.labelRes(): Int = when (this) {
+    FirewallFilter.ALL -> R.string.firewall_filter_all
+    FirewallFilter.BLOCKED -> R.string.firewall_filter_blocked
+    FirewallFilter.ALLOWED -> R.string.firewall_filter_allowed
+    FirewallFilter.SYSTEM -> R.string.firewall_filter_system
+}
+
 @Composable
 private fun AppIcon(row: FirewallAppRowUi) {
-    val shape = RoundedCornerShape(IconBadgeDefaults.AppIconCorner)
-    val size = IconBadgeDefaults.AppIconSize
+    val shape = RoundedCornerShape(IconBadgeDefaults.CompactAppIconCorner)
+    val size = IconBadgeDefaults.CompactAppIconSize
     if (row.icon != null) {
         Image(
             bitmap = row.icon,
@@ -781,7 +896,7 @@ private fun AppIcon(row: FirewallAppRowUi) {
         ) {
             Text(
                 text = row.label.take(1),
-                style = MaterialTheme.typography.titleMedium,
+                style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }

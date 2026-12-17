@@ -25,12 +25,14 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -117,6 +119,12 @@ fun SpeedScreen() {
     var permissionDenied by rememberSaveable { mutableStateOf(false) }
 
     val locationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) {
+        viewModel.refreshCurrentNetwork()
+    }
+
+    val phoneStatePermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
     ) {
         viewModel.refreshCurrentNetwork()
@@ -239,6 +247,15 @@ fun SpeedScreen() {
                 PermissionHelper.openLocationSettings(context)
             }
         },
+        onRequestMobilePhoneState = {
+            if (context.checkSelfPermission(Manifest.permission.READ_PHONE_STATE) !=
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                phoneStatePermissionLauncher.launch(Manifest.permission.READ_PHONE_STATE)
+            } else {
+                PermissionHelper.openAppDetailsSettings(context)
+            }
+        },
         onApplyNetworkRule = { rule ->
             if (rule.speedLimitEnabled) {
                 pendingNetworkRuleKey = rule.networkKey
@@ -262,6 +279,7 @@ private fun SpeedContent(
     onLinkedChange: (Boolean) -> Unit,
     onSaveForNetwork: () -> Unit,
     onRequestWifiLocation: () -> Unit,
+    onRequestMobilePhoneState: () -> Unit,
     onApplyNetworkRule: (NetworkSpeedRule) -> Unit,
     onDeleteNetworkRule: (String) -> Unit,
 ) {
@@ -269,6 +287,7 @@ private fun SpeedContent(
     var uploadFraction by remember { mutableFloatStateOf(kbpsToFraction(state.uploadLimitKbps)) }
     var draggingDownload by remember { mutableStateOf(false) }
     var draggingUpload by remember { mutableStateOf(false) }
+    var pendingDeleteRule by remember { mutableStateOf<NetworkSpeedRule?>(null) }
 
     LaunchedEffect(state.downloadLimitKbps) {
         if (!draggingDownload) downloadFraction = kbpsToFraction(state.downloadLimitKbps)
@@ -277,7 +296,7 @@ private fun SpeedContent(
         if (!draggingUpload) uploadFraction = kbpsToFraction(state.uploadLimitKbps)
     }
 
-    val downloadDisplayKbps = if (draggingDownload) {
+    val downloadDisplayKbps = if (draggingDownload || (state.slidersLinked && draggingUpload)) {
         fractionToKbps(downloadFraction)
     } else {
         state.downloadLimitKbps
@@ -296,7 +315,7 @@ private fun SpeedContent(
         item {
             ScreenHeader(
                 title = stringResource(R.string.speed_title),
-                icon = Icons.Filled.PlayArrow,
+                iconRes = R.drawable.ic_speed,
             )
         }
 
@@ -391,20 +410,68 @@ private fun SpeedContent(
                 state = state,
                 onSaveForNetwork = onSaveForNetwork,
                 onRequestWifiLocation = onRequestWifiLocation,
+                onRequestMobilePhoneState = onRequestMobilePhoneState,
                 onApplyRule = onApplyNetworkRule,
-                onDeleteRule = onDeleteNetworkRule,
+                onDeleteRuleRequest = { rule -> pendingDeleteRule = rule },
             )
         }
     }
+
+    val ruleToDelete = pendingDeleteRule
+    if (ruleToDelete != null) {
+        val displayName = networkRuleDisplayName(ruleToDelete)
+        AlertDialog(
+            onDismissRequest = { pendingDeleteRule = null },
+            title = { Text(stringResource(R.string.speed_delete_rule_title)) },
+            text = { Text(stringResource(R.string.speed_delete_rule_body, displayName)) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingDeleteRule = null
+                        onDeleteNetworkRule(ruleToDelete.networkKey)
+                    },
+                ) {
+                    Text(
+                        text = stringResource(R.string.common_delete),
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteRule = null }) {
+                    Text(stringResource(R.string.common_cancel))
+                }
+            },
+        )
+    }
 }
+
+@Composable
+private fun networkRuleDisplayName(rule: NetworkSpeedRule): String =
+    rule.displayName
+        .takeUnless {
+            it.isBlank() ||
+                it == rule.networkKey ||
+                it.startsWith("WIFI:") ||
+                it.startsWith("MOBILE:") ||
+                it.startsWith("SUB_")
+        }
+        ?: stringResource(
+            if (rule.networkType == NetworkType.WIFI) {
+                R.string.packages_network_wifi
+            } else {
+                R.string.packages_network_mobile
+            },
+        )
 
 @Composable
 private fun NetworkSpeedRulesCard(
     state: SpeedUiState,
     onSaveForNetwork: () -> Unit,
     onRequestWifiLocation: () -> Unit,
+    onRequestMobilePhoneState: () -> Unit,
     onApplyRule: (NetworkSpeedRule) -> Unit,
-    onDeleteRule: (String) -> Unit,
+    onDeleteRuleRequest: (NetworkSpeedRule) -> Unit,
 ) {
     val unlimitedLabel = stringResource(R.string.speed_unlimited)
     NetpilotCard {
@@ -433,8 +500,31 @@ private fun NetworkSpeedRulesCard(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            TextButton(onClick = onRequestWifiLocation) {
+            FilledTonalButton(onClick = onRequestWifiLocation) {
+                Icon(
+                    imageVector = Icons.Filled.LocationOn,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp),
+                )
+                Spacer(Modifier.width(6.dp))
                 Text(stringResource(R.string.speed_grant_location))
+            }
+        }
+        if (state.currentNetworkType == NetworkType.MOBILE && state.currentNetworkKey == null) {
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = stringResource(R.string.speed_phone_permission_hint),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            FilledTonalButton(onClick = onRequestMobilePhoneState) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_mobile),
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp),
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(stringResource(R.string.speed_grant_phone_state))
             }
         }
         Spacer(Modifier.height(8.dp))
@@ -463,21 +553,7 @@ private fun NetworkSpeedRulesCard(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        val safeDisplayName = rule.displayName
-                            .takeUnless {
-                                it.isBlank() ||
-                                    it == rule.networkKey ||
-                                    it.startsWith("WIFI:") ||
-                                    it.startsWith("MOBILE:") ||
-                                    it.startsWith("SUB_")
-                            }
-                            ?: stringResource(
-                                if (rule.networkType == NetworkType.WIFI) {
-                                    R.string.packages_network_wifi
-                                } else {
-                                    R.string.packages_network_mobile
-                                },
-                            )
+                        val safeDisplayName = networkRuleDisplayName(rule)
                         Text(
                             text = safeDisplayName,
                             style = MaterialTheme.typography.bodyMedium,
@@ -499,9 +575,15 @@ private fun NetworkSpeedRulesCard(
                         )
                     }
                     TextButton(onClick = { onApplyRule(rule) }) {
+                        Icon(
+                            imageVector = Icons.Filled.Check,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
                         Text(stringResource(R.string.speed_network_apply))
                     }
-                    IconButton(onClick = { onDeleteRule(rule.networkKey) }) {
+                    IconButton(onClick = { onDeleteRuleRequest(rule) }) {
                         Icon(
                             imageVector = Icons.Filled.Delete,
                             contentDescription = stringResource(R.string.speed_network_delete),
@@ -529,7 +611,7 @@ private fun StatusCard(state: SpeedUiState, onToggleSpeed: (Boolean) -> Unit) {
             verticalAlignment = Alignment.CenterVertically,
         ) {
             IconBadge(
-                imageVector = Icons.Filled.PlayArrow,
+                resId = R.drawable.ic_speed,
                 containerColor = Color.White.copy(alpha = 0.14f),
                 contentColor = if (active) HeroSuccessText else Color.White.copy(alpha = 0.85f),
                 size = IconBadgeDefaults.HeroSize,

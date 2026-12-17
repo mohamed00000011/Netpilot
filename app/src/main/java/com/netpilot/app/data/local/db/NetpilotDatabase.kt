@@ -55,23 +55,24 @@ abstract class NetpilotDatabase : RoomDatabase() {
     companion object {
         const val DATABASE_NAME = "netpilot.db"
 
+        /** DDL of the `network_speed_rules` table added in database version 2. */
+        internal val MIGRATION_1_2_SQL = """
+            CREATE TABLE IF NOT EXISTS `network_speed_rules` (
+                `networkKey` TEXT NOT NULL,
+                `displayName` TEXT NOT NULL,
+                `networkType` TEXT NOT NULL,
+                `speedLimitEnabled` INTEGER NOT NULL,
+                `downloadLimitKbps` INTEGER NOT NULL,
+                `uploadLimitKbps` INTEGER NOT NULL,
+                `configuredByUser` INTEGER NOT NULL,
+                `updatedAt` INTEGER NOT NULL,
+                PRIMARY KEY(`networkKey`)
+            )
+        """.trimIndent()
+
         val MIGRATION_1_2 = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL(
-                    """
-                    CREATE TABLE IF NOT EXISTS `network_speed_rules` (
-                        `networkKey` TEXT NOT NULL,
-                        `displayName` TEXT NOT NULL,
-                        `networkType` TEXT NOT NULL,
-                        `speedLimitEnabled` INTEGER NOT NULL,
-                        `downloadLimitKbps` INTEGER NOT NULL,
-                        `uploadLimitKbps` INTEGER NOT NULL,
-                        `configuredByUser` INTEGER NOT NULL,
-                        `updatedAt` INTEGER NOT NULL,
-                        PRIMARY KEY(`networkKey`)
-                    )
-                    """.trimIndent(),
-                )
+                db.execSQL(MIGRATION_1_2_SQL)
             }
         }
 

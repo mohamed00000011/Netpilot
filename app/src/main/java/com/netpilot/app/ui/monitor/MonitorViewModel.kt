@@ -5,11 +5,12 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.netpilot.app.AppContainer
-import com.netpilot.app.data.repository.toDomain
 import com.netpilot.app.data.system.PermissionHelper
 import com.netpilot.app.domain.engine.BackgroundDrainerAnalyzer
 import com.netpilot.app.domain.engine.BackgroundDrainerInput
-import com.netpilot.app.domain.engine.PackageAttribution
+import com.netpilot.app.domain.engine.ByteTotals
+import com.netpilot.app.domain.engine.CycleRangeResolver
+import com.netpilot.app.domain.engine.DayRangeResolver
 import com.netpilot.app.domain.model.AppCategory
 import com.netpilot.app.domain.model.DisplayUnit
 import com.netpilot.app.domain.model.FirewallRule
@@ -25,6 +26,8 @@ import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 enum class MonitorNetworkFilter {
@@ -55,8 +58,6 @@ data class MonitorDrainerRow(
     val isCloned: Boolean = false,
     val icon: ImageBitmap?,
     val backgroundBytes: Long,
-    val totalBytes: Long,
-    val backgroundPercent: Double,
     val blockableInFirewall: Boolean,
     val isBlockedInBackground: Boolean,
 )
@@ -70,14 +71,10 @@ data class MonitorAppRow(
     val icon: ImageBitmap?,
     val rxBytes: Long,
     val txBytes: Long,
-    val foregroundBytes: Long,
-    val backgroundBytes: Long,
-    val progress: Float,
-    val lastConnectedAt: Long?,
     val hasAnomaly: Boolean,
 ) {
     val totalBytes: Long
-        get() = if (rxBytes > Long.MAX_VALUE - txBytes) Long.MAX_VALUE else rxBytes + txBytes
+        get() = ByteTotals.addSaturated(rxBytes, txBytes)
 }
 
 data class MonitorUiState(
@@ -90,7 +87,6 @@ data class MonitorUiState(
     val displayUnit: DisplayUnit = DisplayUnit.AUTO,
     val loadError: Boolean = false,
     val query: String = "",
-    val nowMs: Long = System.currentTimeMillis(),
     val speedRxBytesPerSec: Long = 0L,
     val speedTxBytesPerSec: Long = 0L,
     val totalRxBytes: Long = 0L,
@@ -112,10 +108,12 @@ class MonitorViewModel(private val container: AppContainer) : ViewModel() {
     private var rawInputs: List<MonitorEntryInput> = emptyList()
     private var firewallRulesByPackage: Map<String, FirewallRule> = emptyMap()
     private val iconCache = HashMap<String, ImageBitmap?>()
+    private val backgroundToggleMutex = Mutex()
     private var speedJob: Job? = null
     private var loadJob: Job? = null
     private var rebuildJob: Job? = null
     private var loadGeneration = 0L
+    private var rebuildGeneration = 0L
 
     init {
         viewModelScope.launch {
@@ -127,7 +125,7 @@ class MonitorViewModel(private val container: AppContainer) : ViewModel() {
             container.firewallRepository.observeRules().collect { rules ->
                 firewallRulesByPackage = rules.associateBy { it.packageName }
                 if (rawInputs.isNotEmpty()) {
-                    rebuild(_uiState.value.nowMs)
+                    rebuild()
                 }
             }
         }
@@ -147,7 +145,10 @@ class MonitorViewModel(private val container: AppContainer) : ViewModel() {
         if (granted) {
             launchLoad { syncThenLoad() }
         } else {
+            loadGeneration++
             loadJob?.cancel()
+            rebuildJob?.cancel()
+            rebuildGeneration++
             rawInputs = emptyList()
             _uiState.update {
                 it.copy(
@@ -197,21 +198,31 @@ class MonitorViewModel(private val container: AppContainer) : ViewModel() {
 
     fun toggleBackgroundBlock(packageName: String, uid: Int, isSystemApp: Boolean) {
         viewModelScope.launch(Dispatchers.IO) {
-            val existing = container.firewallRepository.getRule(packageName)
-            val updated = existing?.copy(
-                blockBackground = !existing.blockBackground,
-                updatedAt = System.currentTimeMillis(),
-            ) ?: FirewallRule(
-                packageName = packageName,
-                uid = uid,
-                allowWifi = true,
-                allowMobile = true,
-                blockBackground = true,
-                whitelistAllowed = false,
-                isSystemApp = isSystemApp,
-                updatedAt = System.currentTimeMillis(),
-            )
-            container.firewallRepository.upsertRule(updated)
+            // Serialize read-modify-write so a quick double tap cannot write the same value twice.
+            backgroundToggleMutex.withLock {
+                val existing = container.firewallRepository.getRule(packageName)
+                val updated = existing?.copy(
+                    blockBackground = !existing.blockBackground,
+                    updatedAt = System.currentTimeMillis(),
+                ) ?: FirewallRule(
+                    packageName = packageName,
+                    uid = uid,
+                    allowWifi = true,
+                    allowMobile = true,
+                    blockBackground = true,
+                    whitelistAllowed = false,
+                    isSystemApp = isSystemApp,
+                    updatedAt = System.currentTimeMillis(),
+                )
+                try {
+                    container.firewallRepository.upsertRule(updated)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // A failed write must never crash the screen; the next database
+                    // emission (or reopening the screen) shows the real stored rule.
+                }
+            }
         }
     }
 
@@ -269,8 +280,6 @@ class MonitorViewModel(private val container: AppContainer) : ViewModel() {
             }
             val summaries = container.usageRepository.queryUsage(startMs, now + 1L, networkType)
             val anomalies = container.database.anomalyEventDao().getPackageNamesSince(startMs).toSet()
-            val lastSeen = container.database.appLastSeenDao().getAll()
-                .associate { it.packageName to it.lastConnectedAt }
             val catalog = container.appCatalogProvider
 
             val inputs = withContext(Dispatchers.Default) {
@@ -286,7 +295,6 @@ class MonitorViewModel(private val container: AppContainer) : ViewModel() {
                         txBytes = summary.txBytes,
                         foregroundBytes = summary.foregroundBytes,
                         backgroundBytes = summary.backgroundBytes,
-                        lastConnectedAt = lastSeen[summary.packageName],
                         hasAnomaly = summary.packageName in anomalies,
                         uid = summary.uid,
                         isCloned = identity.isCloned,
@@ -294,6 +302,7 @@ class MonitorViewModel(private val container: AppContainer) : ViewModel() {
                     )
                 }
             }
+            if (myGen != loadGeneration) return
             rawInputs = inputs
 
             val missingKeys = inputs
@@ -310,7 +319,10 @@ class MonitorViewModel(private val container: AppContainer) : ViewModel() {
             for ((key, bitmap) in loadedIcons) {
                 iconCache[key] = bitmap
             }
-            rebuildAsync(now)
+            if (myGen != loadGeneration) return
+            rebuildJob?.cancel()
+            val generation = ++rebuildGeneration
+            rebuildAsync(generation)
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
@@ -325,14 +337,15 @@ class MonitorViewModel(private val container: AppContainer) : ViewModel() {
         }
     }
 
-    private fun rebuild(nowMs: Long = System.currentTimeMillis()) {
+    private fun rebuild() {
         rebuildJob?.cancel()
+        val generation = ++rebuildGeneration
         rebuildJob = viewModelScope.launch {
-            rebuildAsync(nowMs)
+            rebuildAsync(generation)
         }
     }
 
-    private suspend fun rebuildAsync(nowMs: Long) {
+    private suspend fun rebuildAsync(generation: Long) {
         val state = _uiState.value
         val snapshotInputs = rawInputs
         val snapshotRules = firewallRulesByPackage
@@ -342,8 +355,7 @@ class MonitorViewModel(private val container: AppContainer) : ViewModel() {
                 snapshotInputs.filter { it.category == cat }
             } ?: snapshotInputs
             val result = MonitorListBuilder.build(categoryFiltered, state.query)
-            val rows = result.items.map { item ->
-                val input = item.input
+            val rows = result.items.map { input ->
                 MonitorAppRow(
                     key = input.key,
                     label = input.label,
@@ -353,10 +365,6 @@ class MonitorViewModel(private val container: AppContainer) : ViewModel() {
                     icon = snapshotIcons[input.key],
                     rxBytes = input.rxBytes,
                     txBytes = input.txBytes,
-                    foregroundBytes = input.foregroundBytes,
-                    backgroundBytes = input.backgroundBytes,
-                    progress = item.progress,
-                    lastConnectedAt = input.lastConnectedAt,
                     hasAnomaly = input.hasAnomaly,
                 )
             }
@@ -388,19 +396,17 @@ class MonitorViewModel(private val container: AppContainer) : ViewModel() {
                     isCloned = cloned,
                     icon = snapshotIcons[item.packageName],
                     backgroundBytes = item.backgroundBytes,
-                    totalBytes = item.totalBytes,
-                    backgroundPercent = item.backgroundPercent,
                     blockableInFirewall = item.blockableInFirewall && !cloned,
                     isBlockedInBackground = snapshotRules[item.packageName]?.blockBackground == true,
                 )
             }
             Quad(rows, drainers, result.totalRxBytes, result.totalTxBytes to result.totalBytes)
         }
+        if (generation != rebuildGeneration) return
         _uiState.update {
             it.copy(
                 items = computed.first,
                 drainers = computed.second,
-                nowMs = nowMs,
                 totalRxBytes = computed.third,
                 totalTxBytes = computed.fourth.first,
                 totalBytes = computed.fourth.second,
@@ -414,18 +420,12 @@ class MonitorViewModel(private val container: AppContainer) : ViewModel() {
         val day = 24L * 60 * 60 * 1000
         return when (range) {
             MonitorRange.HOUR -> nowMs - 60L * 60 * 1000
-            MonitorRange.DAY -> nowMs - day
+            MonitorRange.DAY -> DayRangeResolver.startOfDayMs(nowMs)
             MonitorRange.WEEK -> nowMs - 7L * day
             MonitorRange.MONTH -> nowMs - 30L * day
             MonitorRange.CURRENT_CYCLE -> {
-                val active = container.database.dataPackageDao().getActive()
-                if (active.isEmpty()) {
-                    nowMs - 30L * day
-                } else {
-                    active.minOf { entity ->
-                        PackageAttribution.cycleStartMs(entity.toDomain(), nowMs)
-                    }
-                }
+                val active = container.packageRepository.getActivePackages()
+                CycleRangeResolver.currentCycleStartMs(active, nowMs)
             }
         }
     }

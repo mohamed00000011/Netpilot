@@ -24,10 +24,3 @@ data class FirewallAppEntry(
     val category: AppCategory = AppCategory.OTHER,
 )
 
-/**
- * Combined view of firewall mode and all app rules.
- */
-data class FirewallRulesView(
-    val mode: FirewallMode,
-    val entries: List<FirewallAppEntry>,
-)

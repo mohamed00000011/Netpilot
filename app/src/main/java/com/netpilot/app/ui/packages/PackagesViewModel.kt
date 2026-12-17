@@ -4,12 +4,15 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.netpilot.app.AppContainer
+import com.netpilot.app.R
 import com.netpilot.app.data.system.PermissionHelper
 import com.netpilot.app.domain.engine.PackageCalculator
+import com.netpilot.app.domain.engine.PackageInputValidator
 import com.netpilot.app.domain.model.DataPackage
 import com.netpilot.app.domain.model.DisplayUnit
 import com.netpilot.app.domain.model.NetworkType
 import com.netpilot.app.domain.model.PackageForecast
+import com.netpilot.app.service.widget.NetpilotWidgetProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -38,6 +41,7 @@ data class PackagesUiState(
     val hasUsageAccess: Boolean = true,
     val displayUnit: DisplayUnit = DisplayUnit.AUTO,
     val packages: List<PackageCardUi> = emptyList(),
+    val messageRes: Int? = null,
 )
 
 class PackagesViewModel(private val container: AppContainer) : ViewModel() {
@@ -131,12 +135,17 @@ class PackagesViewModel(private val container: AppContainer) : ViewModel() {
             val now = System.currentTimeMillis()
             val identifier = networkIdentifier.trim().ifEmpty { null }
             val thresholds = listOf(alertPercent.coerceIn(1, 100))
+            val safeLimitBytes = limitBytes.coerceAtLeast(1L)
             val pkg = if (existing != null) {
                 existing.copy(
                     name = name.trim(),
                     networkType = networkType,
                     networkIdentifier = identifier,
-                    limitBytes = limitBytes,
+                    limitBytes = safeLimitBytes,
+                    initialUsedBytes = PackageInputValidator.clampInitialUsed(
+                        existing.initialUsedBytes,
+                        safeLimitBytes,
+                    ),
                     cycleStartDay = cycleStartDay,
                     alertThresholds = thresholds,
                 )
@@ -145,29 +154,44 @@ class PackagesViewModel(private val container: AppContainer) : ViewModel() {
                     name = name.trim(),
                     networkType = networkType,
                     networkIdentifier = identifier,
-                    limitBytes = limitBytes,
-                    initialUsedBytes = initialUsedBytes.coerceIn(0L, limitBytes),
+                    limitBytes = safeLimitBytes,
+                    initialUsedBytes = PackageInputValidator.clampInitialUsed(
+                        initialUsedBytes,
+                        safeLimitBytes,
+                    ),
                     cycleStartDay = cycleStartDay,
                     alertThresholds = thresholds,
                     isActive = true,
                     createdAt = now,
                 )
             }
-            container.packageRepository.upsertPackage(pkg)
-            syncNow()
+            try {
+                container.packageRepository.upsertPackage(pkg)
+                syncNow()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                _uiState.update { it.copy(messageRes = R.string.packages_save_failed) }
+            }
         }
     }
 
     fun resetCycle(pkg: DataPackage) {
         viewModelScope.launch {
-            container.packageRepository.upsertPackage(
-                pkg.copy(
-                    cycleResetAt = System.currentTimeMillis(),
-                    trackedDeltaBytes = 0L,
-                    trackedCycleKey = "",
-                ),
-            )
-            syncNow()
+            try {
+                container.packageRepository.upsertPackage(
+                    pkg.copy(
+                        cycleResetAt = System.currentTimeMillis(),
+                        trackedDeltaBytes = 0L,
+                        trackedCycleKey = "",
+                    ),
+                )
+                syncNow()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                _uiState.update { it.copy(messageRes = R.string.packages_save_failed) }
+            }
         }
     }
 
@@ -186,8 +210,20 @@ class PackagesViewModel(private val container: AppContainer) : ViewModel() {
 
     fun deletePackage(id: Long) {
         viewModelScope.launch {
-            container.packageRepository.deletePackage(id)
+            try {
+                container.packageRepository.deletePackage(id)
+                // The widget shows the active package summary; refresh it without waiting for a sync.
+                NetpilotWidgetProvider.requestUpdate(container.appContext)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                _uiState.update { it.copy(messageRes = R.string.packages_delete_failed) }
+            }
         }
+    }
+
+    fun consumeMessage() {
+        _uiState.update { it.copy(messageRes = null) }
     }
 
     fun suggestCurrentNetwork(): Pair<NetworkType?, String> {

@@ -33,6 +33,7 @@ object FirewallUidPolicy {
         protocol: Int,
         dstPort: Int,
         temporaryAllowedPackages: Set<String> = emptySet(),
+        allowForegroundOverride: Boolean = false,
     ): Boolean {
         // System shared UID is always exempt (FW-02).
         if (uid == UID_SYSTEM) return true
@@ -41,6 +42,12 @@ object FirewallUidPolicy {
         if (temporaryAllowedPackages.isNotEmpty() &&
             packagesForUid.any { it in temporaryAllowedPackages }
         ) {
+            return true
+        }
+
+        // Default system exceptions share a UID with other packages (for example GMS/Play Store).
+        // Android cannot route part of a UID outside the TUN, so the whole UID must be allowed.
+        if (packagesForUid.any { it in FirewallPolicy.DEFAULT_EXEMPT_PACKAGES }) {
             return true
         }
 
@@ -62,6 +69,7 @@ object FirewallUidPolicy {
                 isSystemException = packageName == FirewallPolicy.SELF_PACKAGE_NAME ||
                     packageName in FirewallPolicy.DEFAULT_EXEMPT_PACKAGES ||
                     packageName in temporaryAllowedPackages,
+                allowForegroundOverride = allowForegroundOverride,
             )
         }
     }

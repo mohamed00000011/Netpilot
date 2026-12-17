@@ -17,6 +17,7 @@ import com.netpilot.app.domain.engine.UpdateManifestParser
 import com.netpilot.app.domain.model.UpdateInfo
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -147,6 +148,10 @@ class AppUpdateManager(
                 FileOutputStream(partFile).use { output ->
                     val buffer = ByteArray(BUFFER_SIZE)
                     while (true) {
+                        // Leaving the screen clears the ViewModel and cancels this
+                        // coroutine: stop the download instead of draining it in the
+                        // background (the .part file is removed in the finally block).
+                        coroutineContext.ensureActive()
                         val read = input.read(buffer)
                         if (read < 0) break
                         output.write(buffer, 0, read)
@@ -282,7 +287,9 @@ class AppUpdateManager(
             } else {
                 parsedUrl.openConnection()
             }
-            val connection = (rawConnection as HttpURLConnection).apply {
+            val connection = rawConnection as? HttpURLConnection
+                ?: throw IOException("Unsupported URL connection for ${parsedUrl.protocol}")
+            connection.apply {
                 requestMethod = "GET"
                 instanceFollowRedirects = false
                 connectTimeout = CONNECT_TIMEOUT_MS

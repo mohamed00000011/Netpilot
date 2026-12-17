@@ -94,7 +94,10 @@ class UpdateStateHolder(
     /** Hides the update banner for the current app session. */
     fun dismiss() {
         synchronized(stateLock) {
-            dismissedVersionCode = _availableUpdate.value?.versionCode
+            // Idempotent: a second dismiss must not forget the already dismissed version,
+            // otherwise the next silent check would show the same banner again.
+            val current = _availableUpdate.value ?: return
+            dismissedVersionCode = current.versionCode
             _availableUpdate.value = null
         }
     }

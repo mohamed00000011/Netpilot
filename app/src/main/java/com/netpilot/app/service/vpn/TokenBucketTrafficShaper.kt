@@ -167,6 +167,16 @@ class TokenBucketTrafficShaper(
         }
     }
 
+    override fun remoteReceiveBufferBytes(): Int {
+        if (!enabled) return 0
+        return synchronized(lock) {
+            val bucket = downloadBucket ?: return 0
+            (bucket.rateBytesPerSec / 4L)
+                .coerceIn(MIN_REMOTE_RCVBUF_BYTES, MAX_REMOTE_RCVBUF_BYTES)
+                .toInt()
+        }
+    }
+
     internal fun currentDownloadKbps(): Int = synchronized(lock) { downloadLimitKbps }
 
     internal fun currentUploadKbps(): Int = synchronized(lock) { uploadLimitKbps }
@@ -212,6 +222,8 @@ class TokenBucketTrafficShaper(
         const val MAX_KBPS = 20_000
         private const val MIN_RWND_BYTES = 16_384L
         private const val MIN_BUFFER_BYTES = 4_096L
+        private const val MIN_REMOTE_RCVBUF_BYTES = 16_384L
+        private const val MAX_REMOTE_RCVBUF_BYTES = 262_144L
         private const val NANOS_PER_MS = 1_000_000L
         private const val NANOS_PER_SECOND = 1_000_000_000L
 

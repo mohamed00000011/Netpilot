@@ -1,6 +1,7 @@
 package com.netpilot.app.data.local.db
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -44,4 +45,37 @@ class NetpilotDatabaseMigrationTest {
             assertTrue("Missing column $column in 2.json", v2Json.contains("\"columnName\": \"$column\""))
         }
     }
+
+    @Test
+    fun migration1To2SqlMatchesExportedV2Schema() {
+        val v2Json = schemaFile(2).readText()
+        val exportedLine = v2Json.lineSequence().first { line ->
+            // The exported schema uses the `${TABLE_NAME}` placeholder, so the table is
+            // identified by a column that only exists in network_speed_rules.
+            line.contains("\"createSql\"") && line.contains("`networkKey`")
+        }
+        val exportedSql = exportedLine
+            .substringAfter("\"createSql\": \"")
+            .substringBeforeLast("\"")
+            .replace("\${TABLE_NAME}", "network_speed_rules")
+        assertEquals(
+            normalizeSql(exportedSql),
+            normalizeSql(NetpilotDatabase.MIGRATION_1_2_SQL),
+        )
+    }
+
+    @Test
+    fun version1SchemaDoesNotContainTheV2Table() {
+        assertFalse(
+            "network_speed_rules must only be created by the migration",
+            schemaFile(1).readText().contains("\"tableName\": \"network_speed_rules\""),
+        )
+    }
+
+    /** Collapses formatting differences so SQL can be compared by content. */
+    private fun normalizeSql(sql: String): String = sql
+        .replace(Regex("\\s+"), " ")
+        .replace(Regex("\\(\\s+"), "(")
+        .replace(Regex("\\s+\\)"), ")")
+        .trim()
 }

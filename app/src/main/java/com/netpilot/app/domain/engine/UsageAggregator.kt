@@ -64,11 +64,11 @@ object UsageAggregator {
             )
             val totals = map.getOrPut(key) { MutableTotals() }
             if (sample.isBackground) {
-                totals.rxBackground = safeAdd(totals.rxBackground, rx)
-                totals.txBackground = safeAdd(totals.txBackground, tx)
+                totals.rxBackground = ByteTotals.addSaturated(totals.rxBackground, rx)
+                totals.txBackground = ByteTotals.addSaturated(totals.txBackground, tx)
             } else {
-                totals.rxForeground = safeAdd(totals.rxForeground, rx)
-                totals.txForeground = safeAdd(totals.txForeground, tx)
+                totals.rxForeground = ByteTotals.addSaturated(totals.rxForeground, rx)
+                totals.txForeground = ByteTotals.addSaturated(totals.txForeground, tx)
             }
         }
         return map.map { (key, totals) ->
@@ -85,31 +85,4 @@ object UsageAggregator {
             )
         }
     }
-
-    /** Aggregates several snapshot records into one summary per package key. */
-    fun mergeByPackage(records: List<UsageSnapshotRecord>): List<UsageSnapshotRecord> {
-        val map = LinkedHashMap<String, UsageSnapshotRecord>()
-        for (record in records) {
-            val existing = map[record.packageName]
-            map[record.packageName] = if (existing == null) {
-                record.copy(
-                    rxForegroundBytes = record.rxForegroundBytes.coerceAtLeast(0L),
-                    txForegroundBytes = record.txForegroundBytes.coerceAtLeast(0L),
-                    rxBackgroundBytes = record.rxBackgroundBytes.coerceAtLeast(0L),
-                    txBackgroundBytes = record.txBackgroundBytes.coerceAtLeast(0L),
-                )
-            } else {
-                existing.copy(
-                    rxForegroundBytes = safeAdd(existing.rxForegroundBytes, record.rxForegroundBytes.coerceAtLeast(0L)),
-                    txForegroundBytes = safeAdd(existing.txForegroundBytes, record.txForegroundBytes.coerceAtLeast(0L)),
-                    rxBackgroundBytes = safeAdd(existing.rxBackgroundBytes, record.rxBackgroundBytes.coerceAtLeast(0L)),
-                    txBackgroundBytes = safeAdd(existing.txBackgroundBytes, record.txBackgroundBytes.coerceAtLeast(0L)),
-                )
-            }
-        }
-        return map.values.toList()
-    }
-
-    private fun safeAdd(a: Long, b: Long): Long =
-        if (a > Long.MAX_VALUE - b) Long.MAX_VALUE else a + b
 }

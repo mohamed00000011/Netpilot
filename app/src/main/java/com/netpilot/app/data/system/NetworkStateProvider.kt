@@ -125,6 +125,8 @@ class NetworkStateProvider(private val context: Context) {
             if (cleaned.isEmpty() || cleaned == "<unknown ssid>" || cleaned == "0x") "" else cleaned
         } catch (_: SecurityException) {
             ""
+        } catch (_: RuntimeException) {
+            ""
         }
     }
 

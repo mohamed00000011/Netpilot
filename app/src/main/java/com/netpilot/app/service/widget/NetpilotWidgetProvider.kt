@@ -111,9 +111,9 @@ class NetpilotWidgetProvider : AppWidgetProvider() {
             DisplayUnit.AUTO
         }
         val todayTotalBytes = try {
-            container.usageRepository.queryUsage(startOfDayMs, now + 1L, null)
-                .filter { it.packageName != "uid:-1" }
-                .sumOf { it.rxBytes + it.txBytes }
+            WidgetSummaryFormatter.deviceTodayBytes(
+                container.usageRepository.queryUsage(startOfDayMs, now + 1L, null),
+            )
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {

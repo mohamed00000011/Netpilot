@@ -27,17 +27,18 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.annotation.DrawableRes
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.DateRange
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.ShoppingCart
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
@@ -45,6 +46,8 @@ import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -61,6 +64,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -74,6 +78,8 @@ import com.netpilot.app.NetpilotApp
 import com.netpilot.app.R
 import com.netpilot.app.data.system.PermissionHelper
 import com.netpilot.app.domain.engine.ByteFormatters
+import com.netpilot.app.domain.engine.ByteTotals
+import com.netpilot.app.domain.engine.PackageInputValidator
 import com.netpilot.app.domain.model.DataPackage
 import com.netpilot.app.domain.model.DisplayUnit
 import com.netpilot.app.domain.model.NetworkType
@@ -95,6 +101,7 @@ import kotlin.math.roundToLong
 private val dateFormatter: DateTimeFormatter = DateTimeFormatter.ofPattern("d/M/yyyy")
 private const val MB_FACTOR = 1024.0 * 1024.0
 private const val GB_FACTOR = 1024.0 * 1024.0 * 1024.0
+private const val DEFAULT_ALERT_PERCENT = 80
 
 private enum class SizeUnit(val factor: Double) {
     MB(MB_FACTOR),
@@ -110,6 +117,14 @@ fun PackagesScreen() {
     )
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val lifecycleOwner = LocalLifecycleOwner.current
+    val snackbarHostState = remember { SnackbarHostState() }
+    val messageText = state.messageRes?.let { stringResource(it) }
+    LaunchedEffect(state.messageRes) {
+        if (messageText != null) {
+            snackbarHostState.showSnackbar(messageText)
+            viewModel.consumeMessage()
+        }
+    }
 
     DisposableEffect(lifecycleOwner, viewModel) {
         val observer = LifecycleEventObserver { _, event ->
@@ -130,10 +145,10 @@ fun PackagesScreen() {
     val deletingPackage = deletingPackageId?.let { id ->
         state.packages.firstOrNull { it.pkg.id == id }
     }
-    val activeCount = state.packages.count { it.pkg.isActive }
-    val totalRemaining = state.packages
-        .filter { it.pkg.isActive }
-        .sumOf { it.forecast.remainingBytes.coerceAtLeast(0L) }
+    val activePackages = state.packages.filter { it.pkg.isActive }
+    val activeCount = activePackages.size
+    val totalRemaining = ByteTotals.sumSaturated(activePackages.map { it.forecast.remainingBytes })
+    val activeUsedBytes = ByteTotals.sumSaturated(activePackages.map { it.forecast.usedBytes })
 
     Box(modifier = Modifier.fillMaxSize()) {
         LazyColumn(
@@ -149,7 +164,7 @@ fun PackagesScreen() {
             item {
                 ScreenHeader(
                     title = stringResource(R.string.packages_title),
-                    icon = Icons.Filled.ShoppingCart,
+                    iconRes = R.drawable.ic_packages,
                 )
             }
 
@@ -166,6 +181,13 @@ fun PackagesScreen() {
                             )
                             Spacer(Modifier.width(8.dp))
                             TextButton(onClick = { PermissionHelper.openUsageAccessSettings(context) }) {
+                                Icon(
+                                    imageVector = Icons.Filled.Lock,
+                                    contentDescription = null,
+                                    tint = colors.onWarningContainer,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(Modifier.width(4.dp))
                                 Text(
                                     text = stringResource(R.string.dashboard_usage_permission_grant),
                                     color = colors.onWarningContainer,
@@ -200,7 +222,7 @@ fun PackagesScreen() {
                         ) {
                             EmptyState(
                                 text = stringResource(R.string.packages_empty),
-                                icon = Icons.Filled.ShoppingCart,
+                                iconRes = R.drawable.ic_packages,
                             )
                             Spacer(Modifier.height(16.dp))
                             Button(onClick = {
@@ -225,6 +247,7 @@ fun PackagesScreen() {
                             totalCount = state.packages.size,
                             activeCount = activeCount,
                             totalRemaining = totalRemaining,
+                            activeUsedBytes = activeUsedBytes,
                             displayUnit = state.displayUnit,
                         )
                     }
@@ -264,6 +287,13 @@ fun PackagesScreen() {
                 contentDescription = stringResource(R.string.packages_add),
             )
         }
+
+        SnackbarHost(
+            hostState = snackbarHostState,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(start = 16.dp, end = 16.dp, bottom = 88.dp),
+        )
     }
 
     if (editorOpen && (editingPackageId == null || editingPackage != null)) {
@@ -327,12 +357,13 @@ private fun PackagesSummaryHero(
     totalCount: Int,
     activeCount: Int,
     totalRemaining: Long,
+    activeUsedBytes: Long,
     displayUnit: DisplayUnit,
 ) {
     HeroCard {
         Row(verticalAlignment = Alignment.CenterVertically) {
             IconBadge(
-                imageVector = Icons.Filled.ShoppingCart,
+                resId = R.drawable.ic_packages,
                 containerColor = Color.White.copy(alpha = 0.14f),
                 contentColor = Color.White.copy(alpha = 0.85f),
                 size = IconBadgeDefaults.HeroSize,
@@ -371,6 +402,24 @@ private fun PackagesSummaryHero(
             fontWeight = FontWeight.Bold,
             color = Color.White,
         )
+        Spacer(Modifier.height(10.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = stringResource(R.string.packages_usage_total),
+                style = MaterialTheme.typography.bodySmall,
+                color = Color.White.copy(alpha = 0.90f),
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                text = ByteFormatters.formatBytes(activeUsedBytes, displayUnit),
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.Bold,
+                color = Color.White,
+            )
+        }
     }
 }
 
@@ -385,9 +434,23 @@ private fun PackageCard(
     val pkg = card.pkg
     val forecast = card.forecast
     val exhausted = forecast.remainingBytes <= 0L
+    val usedPercent = if (forecast.usedPercent.isFinite()) {
+        forecast.usedPercent.coerceAtLeast(0.0)
+    } else {
+        0.0
+    }
     val colors = statusColors
+    // The first threshold the user chose is when the card starts warning them.
+    val alertThreshold = pkg.alertThresholds
+        .filter { it in 1..100 }
+        .minOrNull()
+        ?: DEFAULT_ALERT_PERCENT
     val barColor by animateColorAsState(
-        targetValue = if (exhausted) colors.danger else MaterialTheme.colorScheme.primary,
+        targetValue = when {
+            exhausted -> colors.danger
+            usedPercent >= alertThreshold -> colors.warning
+            else -> MaterialTheme.colorScheme.primary
+        },
         animationSpec = tween(350),
         label = "packageCardBar",
     )
@@ -427,7 +490,7 @@ private fun PackageCard(
                 )
             }
             Text(
-                text = "${forecast.usedPercent.roundToLong()}%",
+                text = "${usedPercent.roundToLong()}%",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold,
                 color = barColor,
@@ -436,13 +499,13 @@ private fun PackageCard(
 
         Spacer(Modifier.height(12.dp))
         AnimatedProgressBar(
-            progress = (forecast.usedPercent / 100.0).toFloat(),
+            progress = (usedPercent / 100.0).toFloat(),
             color = barColor,
         )
         Spacer(Modifier.height(10.dp))
 
         InfoLine(
-            icon = Icons.Filled.ShoppingCart,
+            iconRes = R.drawable.ic_packages,
             text = stringResource(
                 R.string.packages_used_of,
                 ByteFormatters.formatBytes(forecast.usedBytes, displayUnit),
@@ -459,7 +522,7 @@ private fun PackageCard(
             bold = true,
         )
         InfoLine(
-            icon = Icons.Filled.Info,
+            iconRes = R.drawable.ic_monitor,
             text = stringResource(
                 R.string.packages_daily_avg,
                 ByteFormatters.formatBytes(forecast.dailyAvgBytesPerDay.roundToLong(), displayUnit),
@@ -475,10 +538,13 @@ private fun PackageCard(
         @OptIn(ExperimentalLayoutApi::class)
         FlowRow(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(2.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-            TextButton(onClick = onEdit) {
+            TextButton(
+                onClick = onEdit,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+            ) {
                 Icon(
                     imageVector = Icons.Filled.Edit,
                     contentDescription = null,
@@ -487,7 +553,10 @@ private fun PackageCard(
                 Spacer(Modifier.width(4.dp))
                 Text(stringResource(R.string.packages_edit))
             }
-            TextButton(onClick = onResetCycle) {
+            TextButton(
+                onClick = onResetCycle,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+            ) {
                 Icon(
                     imageVector = Icons.Filled.Refresh,
                     contentDescription = null,
@@ -496,7 +565,10 @@ private fun PackageCard(
                 Spacer(Modifier.width(4.dp))
                 Text(stringResource(R.string.packages_reset_cycle))
             }
-            TextButton(onClick = onDelete) {
+            TextButton(
+                onClick = onDelete,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+            ) {
                 Icon(
                     imageVector = Icons.Filled.Delete,
                     contentDescription = null,
@@ -516,20 +588,31 @@ private fun PackageCard(
 @Composable
 private fun InfoLine(
     text: String,
-    icon: ImageVector,
     color: Color = MaterialTheme.colorScheme.onSurfaceVariant,
     bold: Boolean = false,
+    icon: ImageVector? = null,
+    @DrawableRes iconRes: Int? = null,
 ) {
     Row(
         modifier = Modifier.padding(vertical = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.size(15.dp),
-        )
+        val iconTint = if (bold) color else MaterialTheme.colorScheme.onSurfaceVariant
+        if (icon != null) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = iconTint,
+                modifier = Modifier.size(15.dp),
+            )
+        } else if (iconRes != null) {
+            Icon(
+                painter = painterResource(iconRes),
+                contentDescription = null,
+                tint = iconTint,
+                modifier = Modifier.size(15.dp),
+            )
+        }
         Spacer(Modifier.width(7.dp))
         Text(
             text = text,
@@ -629,6 +712,17 @@ private fun PackageEditorDialog(
         }
     }
 
+    // Switching MB/GB re-expresses the typed numbers in the new unit instead of
+    // silently reinterpreting them (500 MB must not become 500 GB).
+    fun selectUnit(unit: SizeUnit) {
+        if (unit == sizeUnit) return
+        PackageInputValidator.convertSizeText(sizeValue, sizeUnit.factor, unit.factor)
+            ?.let { sizeValue = it }
+        PackageInputValidator.convertSizeText(initialUsedValue, sizeUnit.factor, unit.factor)
+            ?.let { initialUsedValue = it }
+        sizeUnit = unit
+    }
+
     LaunchedEffect(initial?.id) {
         if (initial == null && identifier.isBlank()) {
             val (suggestedType, suggestedId) = onSuggestNetwork()
@@ -657,9 +751,13 @@ private fun PackageEditorDialog(
             ) {
                 OutlinedTextField(
                     value = name,
-                    onValueChange = { name = it },
+                    onValueChange = {
+                        name = it
+                        errorRes = null
+                    },
                     label = { Text(stringResource(R.string.packages_field_name)) },
                     singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
                     modifier = Modifier.fillMaxWidth(),
                 )
 
@@ -673,6 +771,7 @@ private fun PackageEditorDialog(
                         onClick = {
                             if (networkType != NetworkType.WIFI) {
                                 networkType = NetworkType.WIFI
+                                errorRes = null
                                 if (linkToNetwork) {
                                     identifier = ""
                                     requestIdentifierIfNeeded()
@@ -686,6 +785,7 @@ private fun PackageEditorDialog(
                         onClick = {
                             if (networkType != NetworkType.MOBILE) {
                                 networkType = NetworkType.MOBILE
+                                errorRes = null
                                 if (linkToNetwork) {
                                     identifier = ""
                                     requestIdentifierIfNeeded()
@@ -709,6 +809,7 @@ private fun PackageEditorDialog(
                         onClick = {
                             if (!linkToNetwork) {
                                 linkToNetwork = true
+                                errorRes = null
                                 requestIdentifierIfNeeded()
                             }
                         },
@@ -716,7 +817,12 @@ private fun PackageEditorDialog(
                     )
                     FilterChip(
                         selected = !linkToNetwork,
-                        onClick = { if (linkToNetwork) linkToNetwork = false },
+                        onClick = {
+                            if (linkToNetwork) {
+                                linkToNetwork = false
+                                errorRes = null
+                            }
+                        },
                         label = {
                             Text(
                                 stringResource(
@@ -734,10 +840,14 @@ private fun PackageEditorDialog(
                 if (linkToNetwork) {
                     OutlinedTextField(
                         value = identifier,
-                        onValueChange = { identifier = it },
+                        onValueChange = {
+                            identifier = it
+                            errorRes = null
+                        },
                         label = { Text(stringResource(R.string.packages_field_identifier)) },
                         supportingText = { Text(stringResource(R.string.packages_identifier_note)) },
                         singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
                         modifier = Modifier.fillMaxWidth(),
                     )
                     TextButton(onClick = { requestIdentifierIfNeeded() }) {
@@ -754,21 +864,25 @@ private fun PackageEditorDialog(
                     ) {
                         OutlinedTextField(
                             value = sizeValue,
-                            onValueChange = { sizeValue = it },
+                            onValueChange = {
+                                sizeValue = it
+                                errorRes = null
+                            },
                             label = { Text(stringResource(R.string.packages_field_size)) },
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                             singleLine = true,
+                            shape = RoundedCornerShape(14.dp),
                             modifier = Modifier.fillMaxWidth(),
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             FilterChip(
                                 selected = sizeUnit == SizeUnit.MB,
-                                onClick = { sizeUnit = SizeUnit.MB },
+                                onClick = { selectUnit(SizeUnit.MB) },
                                 label = { Text(stringResource(R.string.packages_unit_mb)) },
                             )
                             FilterChip(
                                 selected = sizeUnit == SizeUnit.GB,
-                                onClick = { sizeUnit = SizeUnit.GB },
+                                onClick = { selectUnit(SizeUnit.GB) },
                                 label = { Text(stringResource(R.string.packages_unit_gb)) },
                             )
                         }
@@ -781,20 +895,24 @@ private fun PackageEditorDialog(
                     ) {
                         OutlinedTextField(
                             value = sizeValue,
-                            onValueChange = { sizeValue = it },
+                            onValueChange = {
+                                sizeValue = it
+                                errorRes = null
+                            },
                             label = { Text(stringResource(R.string.packages_field_size)) },
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                             singleLine = true,
+                            shape = RoundedCornerShape(14.dp),
                             modifier = Modifier.weight(1f),
                         )
                         FilterChip(
                             selected = sizeUnit == SizeUnit.MB,
-                            onClick = { sizeUnit = SizeUnit.MB },
+                            onClick = { selectUnit(SizeUnit.MB) },
                             label = { Text(stringResource(R.string.packages_unit_mb)) },
                         )
                         FilterChip(
                             selected = sizeUnit == SizeUnit.GB,
-                            onClick = { sizeUnit = SizeUnit.GB },
+                            onClick = { selectUnit(SizeUnit.GB) },
                             label = { Text(stringResource(R.string.packages_unit_gb)) },
                         )
                     }
@@ -803,30 +921,42 @@ private fun PackageEditorDialog(
                 if (initial == null) {
                     OutlinedTextField(
                         value = initialUsedValue,
-                        onValueChange = { initialUsedValue = it },
+                        onValueChange = {
+                            initialUsedValue = it
+                            errorRes = null
+                        },
                         label = { Text(stringResource(R.string.packages_field_initial_used)) },
                         supportingText = { Text(stringResource(R.string.packages_initial_used_note)) },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                         singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
 
                 OutlinedTextField(
                     value = renewalDay,
-                    onValueChange = { renewalDay = it },
+                    onValueChange = {
+                        renewalDay = it
+                        errorRes = null
+                    },
                     label = { Text(stringResource(R.string.packages_field_renewal_day)) },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
                     modifier = Modifier.fillMaxWidth(),
                 )
 
                 OutlinedTextField(
                     value = alertPercent,
-                    onValueChange = { alertPercent = it },
+                    onValueChange = {
+                        alertPercent = it
+                        errorRes = null
+                    },
                     label = { Text(stringResource(R.string.packages_field_alert_percent)) },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
                     modifier = Modifier.fillMaxWidth(),
                 )
 
@@ -841,14 +971,17 @@ private fun PackageEditorDialog(
                 val cleanName = name.trim()
                 val cleanIdentifier = if (linkToNetwork) identifier.trim() else ""
                 val size = sizeValue.trim().replace(',', '.').toDoubleOrNull()
-                val initialUsed = initialUsedValue.trim().replace(',', '.').toDoubleOrNull() ?: 0.0
+                val initialUsedText = initialUsedValue.trim()
+                val initialUsedParsed = initialUsedText.replace(',', '.').toDoubleOrNull()
                 val day = renewalDay.trim().toIntOrNull()
                 val alert = alertPercent.trim().toIntOrNull()
                 val validation = when {
                     cleanName.isEmpty() -> R.string.packages_error_name
                     linkToNetwork && cleanIdentifier.isEmpty() -> R.string.packages_error_identifier
-                    size == null || size <= 0.0 -> R.string.packages_error_size
-                    initialUsed < 0.0 -> R.string.packages_error_size
+                    !PackageInputValidator.isValidPositiveSize(size) -> R.string.packages_error_size
+                    initial == null && initialUsedText.isNotEmpty() &&
+                        (initialUsedParsed == null || !PackageInputValidator.isValidInitialUsed(initialUsedParsed)) ->
+                        R.string.packages_error_initial_used
                     day == null || day !in 1..31 -> R.string.packages_error_day
                     alert == null || alert !in 1..100 -> R.string.packages_error_alert
                     else -> null
@@ -860,9 +993,16 @@ private fun PackageEditorDialog(
                 val safeAlert = alert ?: return@save
                 val limitBytes = (safeSize * sizeUnit.factor).roundToLong().coerceAtLeast(1L)
                 val initialUsedBytes = if (initial == null) {
-                    (initialUsed * sizeUnit.factor).roundToLong().coerceIn(0L, limitBytes)
+                    val safeInitialUsed = initialUsedParsed ?: 0.0
+                    PackageInputValidator.clampInitialUsed(
+                        (safeInitialUsed * sizeUnit.factor).roundToLong(),
+                        limitBytes,
+                    )
                 } else {
-                    initial?.initialUsedBytes ?: 0L
+                    PackageInputValidator.clampInitialUsed(
+                        initial?.initialUsedBytes ?: 0L,
+                        limitBytes,
+                    )
                 }
                 onSave(
                     cleanName,

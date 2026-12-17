@@ -172,6 +172,20 @@ class PackageAlertEvaluatorTest {
     }
 
     @Test
+    fun roundedPercentTriggersAsSoonAsTheScreenShowsTheThreshold() = runTest {
+        val dao = FakeAlertLogDao()
+        val evaluator = PackageAlertEvaluator(dao, nowProvider = { nowMs })
+        // 79.6% is displayed as 80% on the packages screen, so the 80% alert must fire.
+        val triggers = evaluator.evaluate(
+            pkg = pkg(limitBytes = 100 * mb, trackedDeltaBytes = 796L * mb / 10L),
+            alertsEnabled = true,
+            nowMs = nowMs,
+        )
+        assertEquals(listOf(80), triggers.map { it.thresholdPercent })
+        assertEquals(1, dao.logs.size)
+    }
+
+    @Test
     fun inactivePackageDoesNotAlert() = runTest {
         val dao = FakeAlertLogDao()
         val evaluator = PackageAlertEvaluator(dao, nowProvider = { nowMs })
